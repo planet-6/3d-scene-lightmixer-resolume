@@ -1,0 +1,67 @@
+# Planet6 LightPassMixer: FFGL source plugin (univerzalni macOS bundle) in testni host.
+# Gradnja:
+#   cmake -S ffgl/LightPassMixer -B ffgl/LightPassMixer/build -DCMAKE_BUILD_TYPE=Release
+#   cmake --build ffgl/LightPassMixer/build -j
+cmake_minimum_required(VERSION 3.20)
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "")
+project(LightPassMixer LANGUAGES C CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(FFGL_SDK ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/source/lib)
+# Opozorila SDK niso nasa, ne skrivajmo pa svojih
+set_source_files_properties(${FFGL_SDK}/FFGLSDK.cpp PROPERTIES COMPILE_OPTIONS "-w")
+
+add_library(LightPassMixer MODULE
+  src/LightPassMixer.cpp
+  src/LpackFile.cpp
+  src/SceneCache.cpp
+  src/BeatClock.cpp
+  ${FFGL_SDK}/FFGLSDK.cpp
+)
+target_include_directories(LightPassMixer PRIVATE ${FFGL_SDK} src)
+target_compile_definitions(LightPassMixer PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION $<$<CONFIG:Release>:NDEBUG=1>)
+target_compile_options(LightPassMixer PRIVATE -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations)
+target_link_libraries(LightPassMixer PRIVATE "-framework OpenGL" "-framework AppKit")
+set_target_properties(LightPassMixer PROPERTIES
+  OUTPUT_NAME "Planet6 LightPassMixer"
+  BUNDLE TRUE
+  BUNDLE_EXTENSION bundle
+  MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
+)
+
+# Testni host: nalozi bundle prek plugMain v nevidnem OpenGL 4.1 kontekstu,
+# preveri sliko in meri cas GPU/CPU ter pomnilnik.
+add_executable(lpm_harness ../harness/lpm_harness.mm src/BeatClock.cpp)
+target_include_directories(lpm_harness PRIVATE ${FFGL_SDK} src)
+target_compile_definitions(lpm_harness PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION)
+target_compile_options(lpm_harness PRIVATE -O2 -Wall -Wno-deprecated-declarations)
+target_link_libraries(lpm_harness PRIVATE "-framework OpenGL" "-framework Foundation")
+set_target_properties(lpm_harness PROPERTIES OSX_ARCHITECTURES "arm64")
+
+# Debug razlicica samo za test: SDK z FFGL_DEBUG po vsakem klicu preveri,
+# da plugin pusti GL v privzetem stanju (assert). Ne namescaj v Areno.
+add_library(LightPassMixerDebug MODULE
+  src/LightPassMixer.cpp
+  src/LpackFile.cpp
+  src/SceneCache.cpp
+  src/BeatClock.cpp
+  ${FFGL_SDK}/FFGLSDK.cpp
+)
+target_include_directories(LightPassMixerDebug PRIVATE ${FFGL_SDK} src)
+target_compile_definitions(LightPassMixerDebug PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION FFGL_DEBUG=1)
+target_compile_options(LightPassMixerDebug PRIVATE -O1 -g -UNDEBUG -Wno-deprecated-declarations)
+target_link_libraries(LightPassMixerDebug PRIVATE "-framework OpenGL" "-framework AppKit")
+set_target_properties(LightPassMixerDebug PROPERTIES
+  OUTPUT_NAME "Planet6 LightPassMixer Debug"
+  BUNDLE TRUE
+  BUNDLE_EXTENSION bundle
+  OSX_ARCHITECTURES "arm64"
+  MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
+)

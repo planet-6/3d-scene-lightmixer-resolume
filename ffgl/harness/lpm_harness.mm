@@ -1,0 +1,1375 @@
+// Testni host za Planet6 LightPassMixer.
+//
+// Nalozi FFGL bundle prek plugMain (kot Arena), v nevidnem OpenGL 4.1 Core kontekstu.
+// Nacini:
+//   lpm_harness effects                              testi phaser jedra, barv in ure (brez GL)
+//   lpm_harness params <bundle>                      tabela parametrov (za zascito zamrznitve)
+//   lpm_harness render <bundle> <lpack> <out.raw> [W H]
+//        privzete nastavitve (vse luci bele, polna moc), shrani float32 RGB (vrstice od spodaj):
+//        out.raw (predpomnilnik), out.raw.direct (neposreden izris), out.raw.color (barvni test)
+//   lpm_harness scenarios <bundle> <lpack> <bad.lpack>
+//        popravki iz pregleda kode: prekrivajoce skupine, zastoj, ponovni vklop sloja, Live, konec fade-a, nizek fps
+//   lpm_harness lifecycle <bundle> <lpack> [cycles]
+//        ustvari/nalozi/unici instanco veckrat in preveri, da poraba pomnilnika ne raste
+//   lpm_harness bench <bundle> <lpack> [W H frames instances reloads scenario]
+//        scenario 0: animirani efekti v vseh skupinah (najslabsi primer), 1: samo ena skupina,
+//        2: staticen look (vse prizgano, nic se ne spreminja)
+//        meri GPU in CPU cas na frame, nalaganje, ponovno nalaganje in pomnilnik
+// Izpis: ena vrstica JSON na stdout.
+
+#import <Foundation/Foundation.h>
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl3.h>
+#include <OpenGL/gl3ext.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "BeatClock.h"
+#include <climits>
+#include <copyfile.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include "Effects.h"
+#include "ffgl/FFGL.h"
+
+using Clock = std::chrono::steady_clock;
+
+// CPU cas te niti v ms: steje samo opravljeno delo (plugin + gonilnik), ne cakanja in
+// prekinitev, zato je stabilen tudi, ko druge aplikacije obremenjujejo racunalnik
+static double ThreadCpuMs()
+{
+	struct timespec ts;
+	clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts );
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static FF_Main_FuncPtr g_main = nullptr;
+static std::vector< std::string > g_logs;
+static bool g_ready = false;
+
+static void LogCb( char* s )
+{
+	g_logs.push_back( s );
+	if( std::strstr( s, "Planet6 LightPassMixer: ready" ) )
+		g_ready = true;
+	fprintf( stderr, "[plugin] %s\n", s );
+}
+
+static double FootprintMB()
+{
+	task_vm_info_data_t info;
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	if( task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) != KERN_SUCCESS )
+		return -1;
+	return info.phys_footprint / 1048576.0;
+}
+
+static double ResidentMB()
+{
+	mach_task_basic_info_data_t info;
+	mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+	if( task_info( mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count ) != KERN_SUCCESS )
+		return -1;
+	return info.resident_size / 1048576.0;
+}
+
+static bool CreateContext()
+{
+	CGLPixelFormatAttribute attrs[] = { kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
+										kCGLPFAAccelerated, kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
+										(CGLPixelFormatAttribute)0 };
+	CGLPixelFormatObj pf;
+	GLint n = 0;
+	if( CGLChoosePixelFormat( attrs, &pf, &n ) != kCGLNoError || !pf )
+		return false;
+	CGLContextObj ctx;
+	if( CGLCreateContext( pf, nullptr, &ctx ) != kCGLNoError )
+		return false;
+	CGLDestroyPixelFormat( pf );
+	return CGLSetCurrentContext( ctx ) == kCGLNoError;
+}
+
+static bool LoadBundle( const std::string& bundle )
+{
+	std::string name = bundle;
+	while( !name.empty() && name.back() == '/' )
+		name.pop_back();
+	std::string base = name.substr( name.find_last_of( '/' ) + 1 );
+	base             = base.substr( 0, base.find( ".bundle" ) );
+	std::string bin  = name + "/Contents/MacOS/" + base;
+	void* h          = dlopen( bin.c_str(), RTLD_NOW | RTLD_LOCAL );
+	if( !h )
+	{
+		fprintf( stderr, "dlopen failed: %s\n", dlerror() );
+		return false;
+	}
+	g_main      = (FF_Main_FuncPtr)dlsym( h, "plugMain" );
+	auto setLog = (FF_SetLogCallback_FuncPtr)dlsym( h, "SetLogCallback" );
+	if( setLog )
+		setLog( LogCb );
+	return g_main != nullptr;
+}
+
+static FFMixed Call( FFUInt32 code, FFMixed in, FFInstanceID inst )
+{
+	return g_main( code, in, inst );
+}
+
+static FFMixed U( FFUInt32 v )
+{
+	FFMixed m;
+	m.UIntValue = v;
+	return m;
+}
+static FFMixed P( void* p )
+{
+	FFMixed m;
+	m.PointerValue = p;
+	return m;
+}
+
+struct Plugin
+{
+	FFInstanceID inst = nullptr;
+	std::vector< std::string > names;
+
+	int Find( const std::string& n ) const
+	{
+		for( size_t i = 0; i < names.size(); ++i )
+			if( names[ i ] == n )
+				return (int)i;
+		fprintf( stderr, "unknown param %s\n", n.c_str() );
+		exit( 3 );
+	}
+	void SetF( const std::string& n, float v )
+	{
+		SetParameterStruct s;
+		s.ParameterNumber = (FFUInt32)Find( n );
+		std::memcpy( &s.NewParameterValue.UIntValue, &v, 4 );
+		Call( FF_SET_PARAMETER, P( &s ), inst );
+	}
+	void SetText( const std::string& n, const char* v )
+	{
+		SetParameterStruct s;
+		s.ParameterNumber                  = (FFUInt32)Find( n );
+		s.NewParameterValue.PointerValue = (void*)v;
+		Call( FF_SET_PARAMETER, P( &s ), inst );
+	}
+};
+
+static bool InitPlugin( Plugin& pl, int w, int h )
+{
+	if( Call( FF_INITIALISE_V2, U( 0 ), nullptr ).UIntValue != FF_SUCCESS )
+		return false;
+	unsigned n = Call( FF_GET_NUM_PARAMETERS, U( 0 ), nullptr ).UIntValue;
+	for( unsigned i = 0; i < n; ++i )
+	{
+		const char* s = (const char*)Call( FF_GET_PARAMETER_NAME, U( i ), nullptr ).PointerValue;
+		pl.names.push_back( s ? std::string( s, strnlen( s, 64 ) ) : "" );
+	}
+	FFGLViewportStruct vp = { 0, 0, (GLuint)w, (GLuint)h };
+	FFMixed r             = Call( FF_INSTANTIATE_GL, P( &vp ), nullptr );
+	if( r.PointerValue == (void*)(uintptr_t)FF_FAIL || !r.PointerValue )
+		return false;
+	pl.inst = r.PointerValue;
+	return true;
+}
+
+struct Target
+{
+	GLuint fbo = 0, tex = 0;
+	int w = 0, h = 0;
+	void Create( int W, int H )
+	{
+		w = W;
+		h = H;
+		glGenTextures( 1, &tex );
+		glBindTexture( GL_TEXTURE_2D, tex );
+		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr );
+		glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		glGenFramebuffers( 1, &fbo );
+		glBindFramebuffer( GL_FRAMEBUFFER, fbo );
+		glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0 );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	}
+};
+
+// Referencni "floor": kopija cele slike (eno branje teksture in en zapis na piksel) v locen cilj.
+// GPU cas plugina primerjamo z njim, merjenim v istem zagonu: absolutni casi nihajo +-30-50 %,
+// ko GPU uporabljajo druge aplikacije (Chrome, WindowServer, Arena), razmerje pa ostane stabilno.
+struct FloorPass
+{
+	GLuint prog = 0, vao = 0, src = 0;
+	Target dst, dst2;
+	int flip = 0;
+	bool Create( int w, int h )
+	{
+		const char* vs = "#version 410 core\nvoid main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+		const char* fs = "#version 410 core\nuniform sampler2D uSrc; out vec4 o; void main(){ o = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0); }\n";
+		GLuint v = glCreateShader( GL_VERTEX_SHADER ), f = glCreateShader( GL_FRAGMENT_SHADER );
+		glShaderSource( v, 1, &vs, nullptr );
+		glShaderSource( f, 1, &fs, nullptr );
+		glCompileShader( v );
+		glCompileShader( f );
+		prog = glCreateProgram();
+		glAttachShader( prog, v );
+		glAttachShader( prog, f );
+		glLinkProgram( prog );
+		GLint ok = 0;
+		glGetProgramiv( prog, GL_LINK_STATUS, &ok );
+		glGenVertexArrays( 1, &vao );
+		std::vector< uint8_t > px( (size_t)w * h * 4 );
+		for( size_t i = 0; i < px.size(); ++i )
+			px[ i ] = (uint8_t)( i * 2654435761u >> 24 );
+		glGenTextures( 1, &src );
+		glBindTexture( GL_TEXTURE_2D, src );
+		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data() );
+		glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		dst.Create( w, h );
+		dst2.Create( w, h );
+		return ok != 0;
+	}
+	// Iz fiksne teksture izmenicno v dva cilja (vsak izris svoj render pass, brez verige
+	// odvisnosti), enako kot plugin v meritvi blokov, da sta obe strani razmerja primerljivi
+	void Draw()
+	{
+		const Target& to  = ( flip & 1 ) ? dst2 : dst;
+		const GLuint from = src;
+		++flip;
+		glBindFramebuffer( GL_FRAMEBUFFER, to.fbo );
+		glViewport( 0, 0, to.w, to.h );
+		glUseProgram( prog );
+		glActiveTexture( GL_TEXTURE0 );
+		glBindTexture( GL_TEXTURE_2D, from );
+		glBindVertexArray( vao );
+		glDrawArrays( GL_TRIANGLES, 0, 3 );
+		glBindVertexArray( 0 );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		glUseProgram( 0 );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	}
+};
+
+static double g_simTime = 0.0;// simuliran cas za BPM (60 fps)
+
+static void Frame( Plugin& pl, Target& t, float bpm )
+{
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glViewport( 0, 0, t.w, t.h );
+	SetBeatinfoStruct bi;
+	bi.bpm      = bpm;
+	double bars = g_simTime * bpm / 60.0 / 4.0;
+	bi.barPhase = (float)( bars - std::floor( bars ) );
+	Call( FF_SET_BEATINFO, P( &bi ), pl.inst );
+	ProcessOpenGLStruct pgl = { 0, nullptr, t.fbo };
+	Call( FF_PROCESS_OPENGL, P( &pgl ), pl.inst );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	g_simTime += 1.0 / 60.0;
+}
+
+// Nalaganje: frame-i do "ready", z merjenjem najdaljsega frame-a (upload na GPU)
+static bool LoadScene( Plugin& pl, Target& t, const char* lpack, int& frames, double& maxFrameMs, double& totalMs )
+{
+	g_ready = false;
+	pl.SetText( "Scene", lpack );
+	frames     = 0;
+	maxFrameMs = 0;
+	auto t0    = Clock::now();
+	while( !g_ready && frames < 2000 )
+	{
+		auto a = Clock::now();
+		Frame( pl, t, 128.0f );
+		glFlush();
+		double ms  = std::chrono::duration< double, std::milli >( Clock::now() - a ).count();
+		maxFrameMs = std::max( maxFrameMs, ms );
+		++frames;
+		if( !g_ready )
+			usleep( 1000 );// kot pri hostu: med frame-i je cas za delovno nit
+	}
+	glFinish();
+	totalMs = std::chrono::duration< double, std::milli >( Clock::now() - t0 ).count();
+	return g_ready;
+}
+
+static double Pct( std::vector< double > v, double p )
+{
+	if( v.empty() )
+		return 0;
+	std::sort( v.begin(), v.end() );
+	return v[ std::min( v.size() - 1, (size_t)( p * ( v.size() - 1 ) + 0.5 ) ) ];
+}
+static double Mean( const std::vector< double >& v )
+{
+	double s = 0;
+	for( double x : v )
+		s += x;
+	return v.empty() ? 0 : s / v.size();
+}
+
+// ---------------------------------------------------------------- testi jedra (brez GL)
+static int TestEffects()
+{
+	using namespace lpm;
+	int fails  = 0;
+	auto check = [ & ]( bool ok, const char* what ) {
+		if( !ok )
+		{
+			fprintf( stderr, "FAIL %s\n", what );
+			++fails;
+		}
+	};
+	auto near = []( float a, float b, float eps ) { return std::fabs( a - b ) <= eps; };
+
+	FxParams p;// privzeto: Chase, 1 beat, Size 100 %, Phase 360, Width 50 %, Fwd
+	p.width = 0.0f;
+	// Chase, Phase 360: na beatu b je prizgana samo fikstura b % n (korak na beat)
+	for( int b = 0; b < 12; ++b )
+		for( int i = 0; i < 6; ++i )
+			check( FxLevel( p, b + 0.5, i, 6 ) == ( i == b % 6 ? 1.0f : 0.0f ), "chase step per beat" );
+	// Rate 1/2 beata: korak dvakrat na beat
+	p.rate = 0.5;
+	check( FxLevel( p, 0.75, 1, 6 ) == 1.0f, "chase rate" );
+	p.rate = 1.0;
+	// Width = rep: prejsnja fikstura je med 0 in 1
+	p.width    = 1.0f;
+	float tail = FxLevel( p, 3.5, 2, 6 );
+	check( tail > 0.0f && tail < 1.0f, "chase tail" );
+	p.width = 0.0f;
+	// Phase 0: vse fiksture hkrati
+	p.phaseDeg = 0.0f;
+	p.form     = FORM_PULSE;
+	check( near( FxLevel( p, 4.1, 0, 6 ), FxLevel( p, 4.1, 5, 6 ), 1e-6f ), "phase 0 sync" );
+	p.phaseDeg = 360.0f;
+	p.form     = FORM_CHASE;
+	// Back: obratni vrstni red
+	p.dir = DIR_BACK;
+	check( FxLevel( p, 0.5, 5, 6 ) == 1.0f && FxLevel( p, 0.5, 0, 6 ) == 0.0f, "dir back" );
+	// Bounce: 0 1 2 3 2 1 0 ...
+	p.dir         = DIR_BOUNCE;
+	int expect[]  = { 0, 1, 2, 3, 2, 1, 0, 1 };
+	for( int b = 0; b < 8; ++b )
+		check( FxLevel( p, b + 0.5, expect[ b ], 4 ) == 1.0f, "dir bounce" );
+	// Out: sredina najprej, simetricni fiksturi skupaj
+	p.dir = DIR_OUT;
+	check( FxLevel( p, 0.5, 2, 6 ) == 1.0f && FxLevel( p, 0.5, 3, 6 ) == 1.0f && FxLevel( p, 0.5, 0, 6 ) == 0.0f, "dir out" );
+	check( FxLevel( p, 2.5, 0, 6 ) == 1.0f && FxLevel( p, 2.5, 5, 6 ) == 1.0f, "dir out edge" );
+	// Random smer: permutacija (vsak beat natanko ena prizgana)
+	p.dir = DIR_RANDOM;
+	for( int b = 0; b < 6; ++b )
+	{
+		int on = 0;
+		for( int i = 0; i < 6; ++i )
+			on += FxLevel( p, b + 0.5, i, 6 ) > 0.5f;
+		check( on == 1, "dir random permutation" );
+	}
+	p.dir = DIR_FWD;
+	// Size: 0 = brez vpliva, 50 % = med 0.5 in 1
+	p.size = 0.0f;
+	check( FxLevel( p, 0.5, 3, 6 ) == 1.0f, "size 0" );
+	p.size = 0.5f;
+	check( near( FxLevel( p, 0.5, 3, 6 ), 0.5f, 1e-6f ), "size 50" );
+	p.size = 1.0f;
+	// Strobe: duty 5 % pri Width 0, Phase 0
+	p.form     = FORM_STROBE;
+	p.phaseDeg = 0.0f;
+	check( FxLevel( p, 7.02, 0, 4 ) == 1.0f && FxLevel( p, 7.2, 0, 4 ) == 0.0f, "strobe duty" );
+	// Wave: vrh ob udarcu, obseg 0..1
+	p.form  = FORM_WAVE;
+	p.width = 1.0f;
+	check( FxLevel( p, 2.0, 0, 4 ) > 0.99f && FxLevel( p, 2.5, 0, 4 ) < 0.01f, "wave" );
+	// Random oblika: width 0 = natanko ena na udarec
+	p.form  = FORM_RANDOM;
+	p.width = 0.0f;
+	for( int b = 0; b < 50; ++b )
+	{
+		int on = 0;
+		for( int i = 0; i < 6; ++i )
+			on += FxLevel( p, b + 0.5, i, 6 ) > 0.5f;
+		check( on == 1, "random single" );
+	}
+
+	// Barve: OKLab povratna pretvorba, bela ostane bela, rdeca iz pickerja je (1,0,0) linearno
+	float rgb[ 3 ];
+	OklabToLinear( LinearToOklab( 0.2f, 0.5f, 0.9f ), rgb );
+	check( near( rgb[ 0 ], 0.2f, 1e-3f ) && near( rgb[ 1 ], 0.5f, 1e-3f ) && near( rgb[ 2 ], 0.9f, 1e-3f ), "oklab roundtrip" );
+	OklabToLinear( PickerToOklab( 0.3f, 0.0f ), rgb );
+	check( near( rgb[ 0 ], 1.0f, 1e-3f ) && near( rgb[ 1 ], 1.0f, 1e-3f ) && near( rgb[ 2 ], 1.0f, 1e-3f ), "white" );
+	OklabToLinear( PickerToOklab( 0.0f, 1.0f ), rgb );
+	check( near( rgb[ 0 ], 1.0f, 1e-3f ) && rgb[ 1 ] < 1e-3f && rgb[ 2 ] < 1e-3f, "red" );
+	check( near( SrgbToLinear( 0.5f ), 0.2140f, 1e-3f ), "srgb" );
+	// Svetlost je homogena: Lab * cbrt(k) == linearno * k
+	Lab c = HexToOklab( 0x40E0FF );
+	float full[ 3 ];
+	OklabToLinear( c, full );
+	const float k = std::cbrt( 0.25f );
+	c.L *= k;
+	c.a *= k;
+	c.b *= k;
+	OklabToLinear( c, rgb );
+	check( near( rgb[ 0 ], full[ 0 ] * 0.25f, 1e-3f ) && near( rgb[ 2 ], full[ 2 ] * 0.25f, 1e-3f ), "oklab brightness scale" );
+	// Paleta A-B, Step, Phase 360: sosednje fiksture izmenicno A in B, naslednji korak zamenja
+	Lab ab[ 2 ] = { HexToOklab( 0xFF0000 ), HexToOklab( 0x0000FF ) };
+	Lab x       = PaletteColor( ab, 2, COL_STEP, 0.5, 0, 1.0 );
+	Lab y       = PaletteColor( ab, 2, COL_STEP, 0.5, 1, 1.0 );
+	Lab z       = PaletteColor( ab, 2, COL_STEP, 1.5, 0, 1.0 );
+	check( near( x.L, ab[ 0 ].L, 1e-6f ) && near( y.L, ab[ 1 ].L, 1e-6f ) && near( z.L, ab[ 1 ].L, 1e-6f ), "palette step" );
+	// Fade: polovica poti je mesanica v OKLab
+	Lab h = PaletteColor( ab, 2, COL_FADE, 0.5, 0, 0.0 );
+	check( near( h.a, 0.5f * ( ab[ 0 ].a + ab[ 1 ].a ), 1e-5f ), "palette fade" );
+
+	// Fade: barva ostane enaka (skupen faktor), konec v koncnem casu, neodvisno od svetlosti
+	{
+		float s[ 3 ] = { 1.0f, 0.3f, 0.0f }, zero[ 3 ] = { 0, 0, 0 }, ref = 0.0f;
+		bool hueKept = true;
+		int steps    = 0;
+		while( s[ 0 ] > 0.0f && steps < 10000 )
+		{
+			FadeStep( s, zero, ref, 0.05f, 0.05f );
+			if( s[ 0 ] > 1e-6f && std::fabs( s[ 1 ] / s[ 0 ] - 0.3f ) > 1e-4f )
+				hueKept = false;
+			++steps;
+		}
+		float d[ 3 ] = { 0.015f, 0.015f, 0.015f };
+		float ref2   = 0.0f;
+		int steps2   = 0;
+		while( d[ 0 ] > 0.0f && steps2 < 10000 )
+		{
+			FadeStep( d, zero, ref2, 0.05f, 0.05f );
+			++steps2;
+		}
+		check( hueKept, "fade keeps hue" );
+		check( steps > 70 && steps < 110 && std::abs( steps - steps2 ) <= 2, "fade finite and level independent" );
+		float u[ 3 ] = { 0, 0, 0 }, one[ 3 ] = { 1, 1, 1 }, ref3 = 0.0f;
+		FadeStep( u, one, ref3, 1.0f, 1.0f );
+		check( u[ 0 ] == 1.0f && ref3 == 0.0f, "fade 0 = instant" );
+	}
+
+	// Ura: barPhase od hosta, stetje taktov, prehod na BPM, ko faza miruje, BPM sanitizacija
+	BeatClock::ResetForTests();
+	double tsec = 100.0, beats = 0.0;
+	for( int f = 0; f < 600; ++f )// 10 s pri 60 fps, 120 BPM: 20 beatov (5 taktov)
+	{
+		const double bars = ( f / 60.0 ) * 120.0 / 60.0 / 4.0;
+		beats             = BeatClock::Update( tsec, 120.0f, (float)( bars - std::floor( bars ) ), true );
+		tsec += 1.0 / 60.0;
+	}
+	check( std::fabs( beats - 599.0 / 60.0 * 2.0 ) < 0.02, "clock follows barPhase across bars" );
+	// faza obstane: po 1 s nadaljujemo z BPM brez skoka nazaj
+	const double frozenAt = beats;
+	const float lastPhase = (float)( ( 599.0 / 60.0 * 2.0 / 4.0 ) - std::floor( 599.0 / 60.0 * 2.0 / 4.0 ) );
+	for( int f = 0; f < 180; ++f )
+	{
+		beats = BeatClock::Update( tsec, 120.0f, lastPhase, true );
+		tsec += 1.0 / 60.0;
+	}
+	check( beats > frozenAt + 3.0 && beats < frozenAt + 7.0, "clock free-runs when phase is frozen" );
+	// zastoj Arene 0.6 s v prostem teku: ura mora steti ves cas (120 BPM = 1.2 beata), ne zaostati
+	{
+		const double before = BeatClock::Update( tsec, 120.0f, lastPhase, true );
+		tsec += 0.6;
+		const double after = BeatClock::Update( tsec, 120.0f, lastPhase, true );
+		check( std::fabs( ( after - before ) - 1.2 ) < 1e-6, "free-run clock counts a 0.6 s stall" );
+	}
+	// nova instanca brez informacije hosta (pred prvim SetBeatInfo) ne sme izklopiti sinhronizacije:
+	// host BPM je namenoma 60, faza tece pri 120 BPM, zato prosti tek da polovico beatov
+	{
+		BeatClock::ResetForTests();
+		double t = 200.0, b = 0.0;
+		for( int f = 0; f < 300; ++f )
+		{
+			const double bars = ( f / 60.0 ) * 120.0 / 60.0 / 4.0;
+			b                 = BeatClock::Update( t, 60.0f, (float)( bars - std::floor( bars ) ), true );
+			BeatClock::Update( t + 0.001, 0.0f, 0.0f, false );
+			t += 1.0 / 60.0;
+		}
+		check( std::fabs( b - 299.0 / 60.0 * 2.0 ) < 0.05, "instance without host info keeps the clock in sync" );
+	}
+	check( BeatClock::SanitizeBpm( std::nanf( "" ) ) == 120.0f && BeatClock::SanitizeBpm( 0.0f ) == 120.0f && BeatClock::SanitizeBpm( 5000.0f ) == 999.0f,
+		   "sanitize bpm" );
+
+	// Cena logike plugina na frame pri najvec lucih (64): 2 dimmer FX, barvni FX (Fade cez paleto
+	// v OKLab), fade korak. Brez GL, zato je meritev stabilna tudi na obremenjenem racunalniku.
+	double fxUs = 0.0;
+	{
+		FxParams fa, fb;
+		fa.form = FORM_WAVE;
+		fb.form = FORM_CHASE;
+		fb.dir  = DIR_BOUNCE;
+		Lab st[ kPaletteMaxStop ];
+		for( int i = 0; i < kPalettes[ 1 ].count; ++i )
+			st[ i ] = HexToOklab( kPalettes[ 1 ].hex[ i ] );
+		static float sg[ 64 * 3 ], ref[ 64 ];
+		volatile float sink = 0.0f;
+		const int N         = 20000;
+		const double c0     = ThreadCpuMs();
+		for( int f = 0; f < N; ++f )
+		{
+			const double bt = f * 0.03;
+			for( int k = 0; k < 64; ++k )
+			{
+				const float l = FxLevel( fa, bt, k, 64 ) * FxLevel( fb, bt, k, 64 );
+				float rgb[ 3 ];
+				OklabToLinear( MixLab( PickerToOklab( 0.1f, 0.5f ), PaletteColor( st, kPalettes[ 1 ].count, COL_FADE, bt, k, 1.0 ), 1.0f ), rgb );
+				const float t[ 3 ] = { rgb[ 0 ] * l, rgb[ 1 ] * l, rgb[ 2 ] * l };
+				FadeStep( sg + k * 3, t, ref[ k ], 0.1f, 0.05f );
+			}
+			sink = sink + sg[ 0 ];
+		}
+		fxUs = ( ThreadCpuMs() - c0 ) * 1000.0 / N;
+	}
+	printf( "{\"effects_tests_failed\": %d, \"fx_cpu_us_64_fixtures\": %.2f}\n", fails, fxUs );
+	return fails ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- tabela parametrov (zamrznitev)
+// Izpise vrstico na parameter: indeks|ime|tip|privzeto|min|max|skupina. perf_check jo primerja s
+// tools/params_v4.txt: obstojece vrstice se ne smejo spremeniti, nove se lahko samo dodajo.
+static int Params( const char* bundle )
+{
+	if( !LoadBundle( bundle ) )
+		return 2;
+	if( Call( FF_INITIALISE_V2, U( 0 ), nullptr ).UIntValue != FF_SUCCESS )
+		return 2;
+	unsigned n = Call( FF_GET_NUM_PARAMETERS, U( 0 ), nullptr ).UIntValue;
+	int bad    = 0;
+	for( unsigned i = 0; i < n; ++i )
+	{
+		const char* name = (const char*)Call( FF_GET_PARAMETER_NAME, U( i ), nullptr ).PointerValue;
+		std::string nm   = name ? std::string( name, strnlen( name, 64 ) ) : "";
+		unsigned type    = Call( FF_GET_PARAMETER_TYPE, U( i ), nullptr ).UIntValue;
+		FFMixed d        = Call( FF_GET_PARAMETER_DEFAULT, U( i ), nullptr );
+		GetRangeStruct r;
+		r.parameterNumber = i;
+		r.range           = { 0.0f, 1.0f };
+		Call( FF_GET_RANGE, P( &r ), nullptr );
+		char group[ 64 ] = { 0 };
+		GetStringStruct gs;
+		gs.parameterNumber         = i;
+		gs.stringBuffer.address    = group;
+		gs.stringBuffer.maxToWrite = sizeof( group ) - 1;
+		Call( FF_GET_PARAM_GROUP, P( &gs ), nullptr );
+		const char vis = Call( FF_GET_PRAMETER_VISIBILITY, U( i ), nullptr ).UIntValue ? 'v' : 'h';
+		if( type == FF_TYPE_TEXT || type == FF_TYPE_FILE )
+			printf( "%u|%s|%u|%s|-|-|%s|%c\n", i, nm.c_str(), type, d.PointerValue ? (const char*)d.PointerValue : "", group, vis );
+		else
+		{
+			float dv;
+			std::memcpy( &dv, &d.UIntValue, 4 );
+			printf( "%u|%s|%u|%g|%g|%g|%s|%c\n", i, nm.c_str(), type, dv, r.range.min, r.range.max, group, vis );
+		}
+		if( nm.empty() || nm.size() > 16 )
+		{
+			fprintf( stderr, "FAIL param %u name '%s' (empty or > 16 chars)\n", i, nm.c_str() );
+			++bad;
+		}
+	}
+	return bad ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- render (natancnost)
+static int Render( const char* bundle, const char* lpack, const char* out, int w, int h )
+{
+	Plugin pl;
+	Target t;
+	if( !LoadBundle( bundle ) || !InitPlugin( pl, w, h ) )
+		return 2;
+	t.Create( w, h );
+	pl.SetF( "Dither", 0.0f );
+	int frames;
+	double maxMs, totalMs;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totalMs ) )
+	{
+		fprintf( stderr, "scene did not load\n" );
+		return 2;
+	}
+	// Dve poti v pluginu: neposreden izris (luci so se spremenile) in kopija iz predpomnilnika (miren frame)
+	auto save = [ & ]( const std::string& path ) {
+		std::vector< float > px( (size_t)w * h * 4 );
+		glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+		glReadPixels( 0, 0, w, h, GL_RGBA, GL_FLOAT, px.data() );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		FILE* f = fopen( path.c_str(), "wb" );
+		for( size_t i = 0; i < (size_t)w * h; ++i )
+			fwrite( &px[ i * 4 ], 4, 3, f );
+		fclose( f );
+	};
+	pl.SetF( "Master", 50.0f );
+	Frame( pl, t, 128.0f );
+	pl.SetF( "Master", 100.0f );
+	Frame( pl, t, 128.0f );// spremenjeno: neposreden izris
+	glClearColor( 1, 0, 1, 1 );// zapolni cilj, da kopija ne more "podedovati" prejsnje slike
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glClear( GL_COLOR_BUFFER_BIT );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	Frame( pl, t, 128.0f );
+	Frame( pl, t, 128.0f );// mirno: kopija iz predpomnilnika
+	save( std::string( out ) );
+	pl.SetF( "Master", 50.0f );
+	Frame( pl, t, 128.0f );
+	pl.SetF( "Master", 100.0f );
+	Frame( pl, t, 128.0f );
+	save( std::string( out ) + ".direct" );
+	// Barvni test: stebri (G1) cisto rdeci, letve (G4) dimmer 50 % (kvadratni zakon = 0.25),
+	// ostalo belo. Pricakovano izracuna tools/compare_render.py --gains.
+	pl.SetF( "G1 Color", 0.0f );
+	pl.SetF( "G1 Color Sat", 1.0f );
+	pl.SetF( "G4 Dimmer", 50.0f );
+	Frame( pl, t, 128.0f );
+	Frame( pl, t, 128.0f );
+	save( std::string( out ) + ".color" );
+	printf( "{\"render\": \"%s\", \"direct\": \"%s.direct\", \"width\": %d, \"height\": %d, \"glerror\": %u}\n", out, out, w, h, glGetError() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	return 0;
+}
+
+// ---------------------------------------------------------------- bench (hitrost, pomnilnik)
+static int Bench( const char* bundle, const char* lpack, int w, int h, int frames, int instances, int reloads, int scenario )
+{
+	double fpStart = FootprintMB();
+	if( !CreateContext() )
+		return 2;
+	if( !LoadBundle( bundle ) )
+		return 2;
+	std::vector< Plugin > pls( instances );
+	Target t;
+	for( auto& pl : pls )
+		if( !InitPlugin( pl, w, h ) )
+			return 2;
+	t.Create( w, h );
+	glFinish();
+	double fpInit = FootprintMB();
+	// Ogrevalni frame brez scene: prevajanje shaderja in Metal pipeline (enkratni strosek)
+	auto warm0 = Clock::now();
+	for( auto& pl : pls )
+		Frame( pl, t, 128.0f );
+	glFinish();
+	double firstFrameMs = std::chrono::duration< double, std::milli >( Clock::now() - warm0 ).count();
+	double fpWarm       = FootprintMB();
+
+	int loadFrames = 0;
+	double loadMaxMs = 0, loadTotalMs = 0;
+	for( auto& pl : pls )
+	{
+		int f;
+		double m, tot;
+		if( !LoadScene( pl, t, lpack, f, m, tot ) )
+		{
+			fprintf( stderr, "scene did not load\n" );
+			return 2;
+		}
+		loadFrames  = std::max( loadFrames, f );
+		loadMaxMs   = std::max( loadMaxMs, m );
+		loadTotalMs = std::max( loadTotalMs, tot );
+	}
+	glFinish();
+	double fpLoaded = FootprintMB();
+
+	// Ponovno nalaganje iste scene (menjava scene v zivo): pomnilnik ne sme rasti
+	double reloadMaxMs = 0;
+	for( int r = 0; r < reloads; ++r )
+	{
+		int f;
+		double m, tot;
+		pls[ 0 ].SetText( "Scene", "" );
+		Frame( pls[ 0 ], t, 128.0f );
+		if( !LoadScene( pls[ 0 ], t, lpack, f, m, tot ) )
+			return 2;
+		reloadMaxMs = std::max( reloadMaxMs, m );
+	}
+	glFinish();
+	double fpReloaded = FootprintMB();
+
+	// Scenariji (imena parametrov v2)
+	for( auto& pl : pls )
+	{
+		if( scenario == 2 )
+		{
+			// Staticen look (najpogostejsi primer v showu): vse prizgano, nic se ne premika
+			for( int g = 0; g < 8; ++g )
+			{
+				pl.SetF( "G" + std::to_string( g + 1 ) + " Color", g / 8.0f );
+				pl.SetF( "G" + std::to_string( g + 1 ) + " Color Sat", 0.6f );
+			}
+			continue;
+		}
+		if( scenario == 1 )
+		{
+			// Najlazji primer: prizgana samo ena skupina (kip), ostale ugasnjene
+			for( int g = 0; g < 8; ++g )
+				pl.SetF( "G" + std::to_string( g + 1 ) + " Dimmer", g == 1 ? 100.0f : 0.0f );
+			continue;
+		}
+		// Najslabsi primer: vse skupine v FX A (Wave), lihe tudi v FX B (Chase), vse v barvnem FX
+		// (Fade cez Rainbow), Fade 0.3 s, Soft tonemap: vsak frame se vse spremeni
+		pl.SetF( "Fade", 0.3f );
+		pl.SetF( "Tonemap", 1.0f );
+		pl.SetF( "FX A Form", (float)lpm::FORM_WAVE );
+		pl.SetF( "FX B Form", (float)lpm::FORM_CHASE );
+		pl.SetF( "FX B Dir", (float)lpm::DIR_BOUNCE );
+		pl.SetF( "Col Mode", (float)lpm::COL_FADE );
+		pl.SetF( "Col Palette", 1.0f );
+		for( int g = 0; g < 8; ++g )
+		{
+			std::string pre = "G" + std::to_string( g + 1 ) + " ";
+			pl.SetF( pre + "FX A", 1.0f );
+			pl.SetF( pre + "FX B", ( g % 2 ) ? 1.0f : 0.0f );
+			pl.SetF( pre + "Col FX", 1.0f );
+		}
+	}
+
+	// GPU cas: obroc poizvedb, rezultate beremo z zamikom, da ne ustavljamo cevovoda
+	Target tAlt;// drugi cilj: vsak izris plugina gre izmenicno v t ali tAlt
+	tAlt.Create( w, h );
+	unsigned qCounter = 0;
+	const int Q       = 8;
+	GLuint q[ Q ];
+	glGenQueries( Q, q );
+	FloorPass floorPass;
+	if( !floorPass.Create( w, h ) )
+		return 2;
+	std::vector< double > gpuMs, cpuMs, threadMs;
+	for( int i = 0; i < 30; ++i )
+		for( auto& pl : pls )
+			Frame( pl, t, 128.0f );
+	glFinish();
+	auto wall0 = Clock::now();
+	for( int i = 0; i < frames; ++i )
+	{
+		if( i >= Q )
+		{
+			GLuint64 ns = 0;
+			glGetQueryObjectui64v( q[ i % Q ], GL_QUERY_RESULT, &ns );
+			gpuMs.push_back( ns / 1e6 );
+		}
+		glBeginQuery( GL_TIME_ELAPSED, q[ i % Q ] );
+		auto a = Clock::now();
+		for( auto& pl : pls )
+			Frame( pl, ( qCounter++ & 1 ) ? tAlt : t, 128.0f );// vsak izris v drug cilj
+		cpuMs.push_back( std::chrono::duration< double, std::milli >( Clock::now() - a ).count() / instances );
+		glEndQuery( GL_TIME_ELAPSED );
+	}
+	glFinish();
+	double wallMs = std::chrono::duration< double, std::milli >( Clock::now() - wall0 ).count();
+
+	// Zanesljiva meritev: izmenicni bloki po 100 frame-ov plugina in floor kopije, vsak z glFinish.
+	// Razmerje medianih casov na frame je neodvisno od tega, koliko GPU zasedajo druge aplikacije.
+	// CPU cas na frame v zanki s premorom (2 ms): GPU dohaja, vrsta ukazov ni polna in gonilnik
+	// ne caka (vrtenje bi stelo kot CPU cas). Oddajo ukazov (flush) v Areni opravi host enkrat
+	// na frame za vse sloje, zato je tu ne stejemo pluginu. Meja velja za mediano.
+	for( int i = 0; i < 300; ++i )
+	{
+		// en cilj: menjava FBO na izris (nov render pass) je strosek hosta, ne plugina; prekrivanje
+		// izrisov vpliva samo na GPU, ne na CPU delo pri oddaji ukazov
+		const double c0 = ThreadCpuMs();
+		for( auto& pl : pls )
+			Frame( pl, t, 128.0f );
+		threadMs.push_back( ( ThreadCpuMs() - c0 ) / instances );
+		if( i % 8 == 7 )
+			glFlush();
+		usleep( 2000 );
+	}
+
+	// Plugin rise izmenicno v dva cilja (vsak izris svoj render pass), sicer bi tile GPU
+	// zaporedne izrise v isti cilj zavrgel kot prekrite in meritev bi bila prekratka.
+	std::vector< double > blockPlugin, blockFloor;
+	unsigned drawCounter = 0;
+	for( int b = 0; b < 7; ++b )
+	{
+		auto t0 = Clock::now();
+		for( int i = 0; i < 100; ++i )
+			for( auto& pl : pls )
+				Frame( pl, ( drawCounter++ & 1 ) ? tAlt : t, 128.0f );// vsak izris v drug cilj
+		glFinish();
+		blockPlugin.push_back( std::chrono::duration< double, std::milli >( Clock::now() - t0 ).count() / ( 100.0 * instances ) );
+		t0 = Clock::now();
+		for( int i = 0; i < 100; ++i )
+			floorPass.Draw();
+		glFinish();
+		blockFloor.push_back( std::chrono::duration< double, std::milli >( Clock::now() - t0 ).count() / 100.0 );
+	}
+	const double framePluginMs = Pct( blockPlugin, 0.5 ), frameFloorMs = Pct( blockFloor, 0.5 );
+	double fpEnd  = FootprintMB();
+	for( auto& pl : pls )
+		Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	glFinish();
+	usleep( 1000000 );// gonilnik sprosca pomnilnik z zamikom
+	double fpFreed = FootprintMB();
+	for( double& g : gpuMs )
+		g /= instances;
+
+	printf( "{\"mode\": \"bench\", \"width\": %d, \"height\": %d, \"frames\": %d, \"instances\": %d, "
+			"\"gpu_ms_mean\": %.4f, \"gpu_ms_p95\": %.4f, \"gpu_ms_max\": %.4f, "
+			"\"frame_ms\": %.4f, \"floor_frame_ms\": %.4f, \"frame_ratio\": %.3f, "
+			"\"thread_cpu_ms_p50\": %.4f, \"thread_cpu_ms_p95\": %.4f, "
+			"\"cpu_ms_mean\": %.4f, \"cpu_ms_p95\": %.4f, \"cpu_ms_max\": %.4f, \"fps_capacity\": %.0f, "
+			"\"load_frames\": %d, \"load_total_ms\": %.1f, \"load_frame_max_ms\": %.2f, "
+			"\"first_frame_ms\": %.1f, \"reloads\": %d, \"reload_frame_max_ms\": %.2f, \"scenario\": %d, "
+			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
+			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, \"glerror\": %u}\n",
+			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
+			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
+			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, firstFrameMs, reloads, reloadMaxMs,
+			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
+			fpEnd, fpFreed, ResidentMB(), glGetError() );
+	return 0;
+}
+
+// ---------------------------------------------------------------- zivljenjski cikel (puscanje)
+// N-krat: ustvari instanco, nalozi sceno, izrisi 30 frame-ov, unici. Poraba ne sme rasti.
+static int Lifecycle( const char* bundle, const char* lpack, int cycles )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	Target t;
+	t.Create( 1280, 720 );
+	std::vector< double > fp;
+	for( int c = 0; c < cycles; ++c )
+	{
+		Plugin pl;
+		if( !InitPlugin( pl, 1280, 720 ) )
+			return 2;
+		int f;
+		double m, tot;
+		if( !LoadScene( pl, t, lpack, f, m, tot ) )
+			return 2;
+		for( int i = 0; i < 30; ++i )
+			Frame( pl, t, 128.0f );
+		Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+		glFinish();
+		fp.push_back( FootprintMB() );
+	}
+	printf( "{\"mode\": \"lifecycle\", \"cycles\": %d, \"footprint_first_mb\": %.1f, \"footprint_last_mb\": %.1f, \"growth_mb\": %.1f}\n", cycles,
+			fp.front(), fp.back(), fp.back() - fp.front() );
+	return 0;
+}
+
+// ---------------------------------------------------------------- scenariji iz pregleda kode
+// 1. paket s prekrivajocimi se skupinami mora biti zavrnjen (brez prepisa pomnilnika)
+// 2. dva klipa iste scene na dveh slojih: zastoj Arene ne sme zamenjati luci med klipoma;
+//    ponovno vklopljen sloj ne pokaze looka drugega sloja (samodejnega prevzema ni)
+// 4. Fade se konca v koncnem casu (izhod tocno 0 po ~4.6 x Fade)
+// 5. pri nizkem fps (3 fps) se fade normalno premika
+static std::vector< float > ReadRGB( Target& t )
+{
+	std::vector< float > px( (size_t)t.w * t.h * 4 ), rgb( (size_t)t.w * t.h * 3 );
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glReadPixels( 0, 0, t.w, t.h, GL_RGBA, GL_FLOAT, px.data() );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	for( size_t i = 0; i < (size_t)t.w * t.h; ++i )
+		for( int c = 0; c < 3; ++c )
+			rgb[ i * 3 + c ] = px[ i * 4 + c ];
+	return rgb;
+}
+static double MaxDiff( const std::vector< float >& a, const std::vector< float >& b )
+{
+	double m = 0;
+	for( size_t i = 0; i < a.size(); ++i )
+		m = std::max( m, (double)std::fabs( a[ i ] - b[ i ] ) );
+	return m;
+}
+static double MaxVal( const std::vector< float >& a )
+{
+	double m = 0;
+	for( float v : a )
+		m = std::max( m, (double)v );
+	return m;
+}
+static double MeanVal( const std::vector< float >& a )
+{
+	double m = 0;
+	for( float v : a )
+		m += v;
+	return a.empty() ? 0.0 : m / (double)a.size();
+}
+// ---- uporabniski vmesnik v Areni: prikazna imena, vidnost in besedilo vrednosti
+static std::string DisplayName( Plugin& pl, const std::string& n )
+{
+	char buf[ 64 ] = { 0 };
+	GetStringStruct s;
+	s.parameterNumber         = (FFUInt32)pl.Find( n );
+	s.stringBuffer.address    = buf;
+	s.stringBuffer.maxToWrite = sizeof( buf ) - 1;
+	Call( FF_GET_PARAM_DISPLAY_NAME, P( &s ), pl.inst );
+	return buf;
+}
+static bool Visible( Plugin& pl, const std::string& n )
+{
+	return Call( FF_GET_PRAMETER_VISIBILITY, U( (FFUInt32)pl.Find( n ) ), pl.inst ).UIntValue != 0;
+}
+static std::string DisplayValue( Plugin& pl, const std::string& n )
+{
+	const char* s = (const char*)Call( FF_GET_PARAMETER_DISPLAY, U( (FFUInt32)pl.Find( n ) ), pl.inst ).PointerValue;
+	return s ? std::string( s ) : std::string();
+}
+
+// Vrne stevilo napak; vsako izpise na stderr. Pricakuje nalozeno temple.lpack (5 skupin) in Fade 0.3.
+static int CheckUi( Plugin& pl, Target& t )
+{
+	int fails   = 0;
+	auto expect = [ & ]( bool ok, const std::string& what ) {
+		if( !ok )
+		{
+			fprintf( stderr, "FAIL ui: %s\n", what.c_str() );
+			++fails;
+		}
+	};
+	auto name = [ & ]( const std::string& n, const std::string& want ) {
+		const std::string got = DisplayName( pl, n );
+		expect( got == want, n + " display name '" + got + "' != '" + want + "'" );
+	};
+	auto text = [ & ]( const std::string& n, const std::string& want ) {
+		const std::string got = DisplayValue( pl, n );
+		expect( got == want, n + " value text '" + got + "' != '" + want + "'" );
+	};
+	name( "G1 Dimmer", "Column LEDs" );
+	name( "G1 Color", "Color" );
+	name( "G1 Color Alpha", "Color" );
+	name( "G2 FX A", "Statue" );
+	name( "G3 FX B", "Back Windows" );
+	name( "G4 Col FX", "Ceiling Battens" );
+	name( "G5 Flash", "Ambient" );
+	for( const char* n : { "G5 Dimmer", "G5 Color", "G5 FX A", "G5 Flash", "Color A", "Color B Blue", "All Color", "All Color Mix", "Scene Fade" } )
+		expect( Visible( pl, n ), std::string( n ) + " should be visible" );
+	for( const char* n : { "G6 Dimmer", "G6 Color", "G6 Color Sat", "G6 FX A", "G8 FX B", "G6 Col FX", "G8 Flash", "Spare 2",
+						   "FX A Spare 1", "Col Spare 2", "Flash Spare 1" } )
+		expect( !Visible( pl, n ), std::string( n ) + " should be hidden" );
+	text( "Master", "100%" );
+	text( "G1 Dimmer", "100%" );
+	text( "FX B Width", "50%" );
+	text( "FX A Phase", "360 deg" );
+	text( "Exposure", "+0.0 EV" );
+	text( "Fade", "0.30 s" );
+	text( "Scene Fade", "1.0 s" );
+	text( "All Color Mix", "0%" );
+	text( "Color B Blue", "255" );
+	text( "Color A Green", "0" );
+	// Color A in B samo pri paleti A-B (skrivanje po nacinu)
+	pl.SetF( "Col Palette", 2.0f );
+	Frame( pl, t, 128.0f );
+	expect( !Visible( pl, "Color A" ) && !Visible( pl, "Color B Blue" ), "Color A/B should hide for palette Fire" );
+	pl.SetF( "Col Palette", 0.0f );
+	Frame( pl, t, 128.0f );
+	expect( Visible( pl, "Color A Green" ) && Visible( pl, "Color B" ), "Color A/B should show again for palette A-B" );
+	return fails;
+}
+
+static int Scenarios( const char* bundle, const char* lpack, const char* badLpack )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	const int W = 640, H = 360;
+
+	// 1. prekrivajoce se skupine
+	Plugin D;
+	Target td;
+	if( !InitPlugin( D, W, H ) )
+		return 2;
+	td.Create( W, H );
+	g_logs.clear();
+	D.SetText( "Scene", badLpack );
+	for( int i = 0; i < 20; ++i )
+		Frame( D, td, 128.0f );
+	bool overlapRejected = false;
+	for( auto& l : g_logs )
+		overlapRejected |= l.find( "groups overlap" ) != std::string::npos;
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), D.inst );
+
+	// dva klipa (sloja) iste scene: A = stebri rdeci, B = stebri modri
+	Plugin A, B;
+	Target ta, tb;
+	if( !InitPlugin( A, W, H ) || !InitPlugin( B, W, H ) )
+		return 2;
+	ta.Create( W, H );
+	tb.Create( W, H );
+	int f;
+	double m, tot;
+	if( !LoadScene( A, ta, lpack, f, m, tot ) || !LoadScene( B, tb, lpack, f, m, tot ) )
+		return 2;
+	for( Plugin* pl : { &A, &B } )
+	{
+		pl->SetF( "Dither", 0.0f );
+		pl->SetF( "Fade", 0.3f );
+		pl->SetF( "G1 Color Sat", 1.0f );
+	}
+	const int uiFails = CheckUi( A, ta );
+	A.SetF( "G1 Color", 0.0f );
+	B.SetF( "G1 Color", 0.66f );
+	auto both = [ & ]( int frames ) {
+		for( int i = 0; i < frames; ++i )
+		{
+			Frame( A, ta, 128.0f );
+			Frame( B, tb, 128.0f );
+			usleep( 16000 );
+		}
+	};
+	both( 110 );
+	const std::vector< float > a0 = ReadRGB( ta );
+	const std::vector< float > b0 = ReadRGB( tb );
+
+	// 2a. zastoj Arene 0.35 s: noben klip ne sme prevzeti luci drugega (preverimo oba)
+	usleep( 350000 );
+	Frame( A, ta, 128.0f );
+	Frame( B, tb, 128.0f );
+	const double stallJump = std::max( MaxDiff( a0, ReadRGB( ta ) ), MaxDiff( b0, ReadRGB( tb ) ) );
+
+	// 2b. B izklopljen 1 s (bypass naglasnega sloja), A tece; ob vklopu B pokaze SVOJ look
+	//     (instanca ohrani stanje), nikoli looka A (samodejnega prevzema ni)
+	for( int i = 0; i < 60; ++i )
+	{
+		Frame( A, ta, 128.0f );
+		usleep( 16000 );
+	}
+	Frame( A, ta, 128.0f );
+	Frame( B, tb, 128.0f );
+	const double restartForeign = MaxDiff( ReadRGB( tb ), b0 );// prvi frame po vklopu = lastni look
+	both( 120 );
+	const double returnDiff = MaxDiff( ReadRGB( tb ), b0 );
+
+	// 4. Fade 0.2 s do nic: po 1.3 s mora biti izhod tocno 0 (ne eksponentni rep)
+	A.SetF( "Fade", 0.2f );
+	A.SetF( "Master", 0.0f );
+	for( int i = 0; i < 80; ++i )
+	{
+		Frame( A, ta, 128.0f );
+		usleep( 16000 );
+	}
+	const double fadeResidual = MaxVal( ReadRGB( ta ) );
+
+	// 5. nizek fps (3 fps, Arena pod veliko obremenitvijo): fade se mora se vedno premikati.
+	// B najprej nekaj casa rise sam pri normalni hitrosti, nato ugasne pri 3 fps.
+	for( int i = 0; i < 110; ++i )
+	{
+		Frame( B, tb, 128.0f );
+		usleep( 16000 );
+	}
+	B.SetF( "Fade", 1.0f );
+	B.SetF( "Master", 0.0f );
+	std::vector< double > lowFps;
+	for( int i = 0; i < 4; ++i )
+	{
+		usleep( 330000 );
+		Frame( B, tb, 128.0f );
+		lowFps.push_back( MeanVal( ReadRGB( tb ) ) );// povprecje: HDR cevi ostanejo odrezane na 1.0
+	}
+	const double lowFpsProgress = lowFps.front() - lowFps.back();
+
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), A.inst );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), B.inst );
+
+	// 6. barve: E uporablja nove kontrole, F isto barvo po starem (barva skupine). Sliki morata biti enaki.
+	Plugin E, F;
+	Target te, tf;
+	if( !InitPlugin( E, W, H ) || !InitPlugin( F, W, H ) )
+		return 2;
+	te.Create( W, H );
+	tf.Create( W, H );
+	if( !LoadScene( E, te, lpack, f, m, tot ) || !LoadScene( F, tf, lpack, f, m, tot ) )
+		return 2;
+	auto settle = [ & ]() {
+		for( int i = 0; i < 4; ++i )
+		{
+			Frame( E, te, 128.0f );
+			Frame( F, tf, 128.0f );
+		}
+	};
+	for( Plugin* pl : { &E, &F } )
+		pl->SetF( "Dither", 0.0f );
+	// 6a. All Color rdeca, Mix 100 %  ==  vse skupine rdece
+	E.SetF( "All Color", 1.0f );
+	E.SetF( "All Color Green", 0.0f );
+	E.SetF( "All Color Blue", 0.0f );
+	E.SetF( "All Color Mix", 100.0f );
+	for( int g = 1; g <= 5; ++g )
+	{
+		F.SetF( "G" + std::to_string( g ) + " Color", 0.0f );
+		F.SetF( "G" + std::to_string( g ) + " Color Sat", 1.0f );
+	}
+	settle();
+	const double allColorDiff = MaxDiff( ReadRGB( te ), ReadRGB( tf ) );
+	// 6b. All Color Mix 50 %: slika mora biti med obema (ne enaka nobeni)
+	E.SetF( "All Color Mix", 50.0f );
+	for( int g = 1; g <= 5; ++g )
+		F.SetF( "G" + std::to_string( g ) + " Color Sat", 0.0f );
+	settle();
+	const double allHalfFromWhite = MaxDiff( ReadRGB( te ), ReadRGB( tf ) );
+	// 6c. paleta A-B, Static, Phase 0: G1 v barvnem FX dobi tocno Color A (zelena)
+	E.SetF( "All Color Mix", 0.0f );
+	E.SetF( "Col Palette", 0.0f );
+	E.SetF( "Col Mode", (float)lpm::COL_STATIC );
+	E.SetF( "Col Phase", 0.0f );
+	E.SetF( "G1 Col FX", 1.0f );
+	E.SetF( "Color A", 0.0f );
+	E.SetF( "Color A Green", 1.0f );
+	E.SetF( "Color A Blue", 0.0f );
+	F.SetF( "G1 Color", 1.0f / 3.0f );
+	F.SetF( "G1 Color Sat", 1.0f );
+	settle();
+	const double chaseADiff = MaxDiff( ReadRGB( te ), ReadRGB( tf ) );
+	// 6d. Col Phase 360: druga fikstura G1 dobi Color B, zato slika ni vec enaka
+	E.SetF( "Col Phase", 360.0f );
+	settle();
+	const double chaseBMoved = MaxDiff( ReadRGB( te ), ReadRGB( tf ) );
+	// 6e. Bri skupine velja tudi za paleto A-B (G1 Bri 0.3 mora potemniti G1)
+	E.SetF( "Col Phase", 0.0f );
+	settle();
+	const double abFull = MeanVal( ReadRGB( te ) );
+	E.SetF( "G1 Color Bri", 0.3f );
+	settle();
+	const double abDimmed = abFull - MeanVal( ReadRGB( te ) );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), E.inst );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), F.inst );
+
+	// 7. menjava scene (isto prizorisce, drugo ozadje): nikoli crnina, nivoji ostanejo
+	char real[ PATH_MAX ];
+	if( !realpath( lpack, real ) )
+		return 2;
+	std::string dir = badLpack;
+	dir             = dir.substr( 0, dir.find_last_of( '/' ) );
+	const std::string sw = dir + "/switch.lpack", late = dir + "/late.lpack", huge = dir + "/huge.lpack";
+	unlink( sw.c_str() );
+	unlink( late.c_str() );
+	if( symlink( real, sw.c_str() ) != 0 )
+		return 2;
+	Plugin S;
+	Target ts;
+	if( !InitPlugin( S, W, H ) )
+		return 2;
+	ts.Create( W, H );
+	if( !LoadScene( S, ts, lpack, f, m, tot ) )
+		return 2;
+	S.SetF( "Dither", 0.0f );
+	S.SetF( "Fade", 0.5f );
+	S.SetF( "G2 Dimmer", 40.0f );
+	for( int i = 0; i < 180; ++i )// Fade 0.5 s tece v realnem casu: ustalimo (~2.9 s > 4.6 x Fade)
+	{
+		Frame( S, ts, 128.0f );
+		usleep( 16000 );
+	}
+	const std::vector< float > sref = ReadRGB( ts );
+	auto readyLogs = [ & ]() {
+		int n = 0;
+		for( auto& l : g_logs )
+			n += l.find( ": ready " ) != std::string::npos ? 1 : 0;
+		return n;
+	};
+	auto runFor = [ & ]( int frames ) {
+		double worst = 0.0;
+		for( int i = 0; i < frames; ++i )
+		{
+			Frame( S, ts, 128.0f );
+			worst = std::max( worst, MaxDiff( ReadRGB( ts ), sref ) );
+		}
+		return worst;
+	};
+	g_logs.clear();
+	S.SetText( "Scene", sw.c_str() );
+	const double switchWorst = runFor( 40 );
+	const int switchReady    = readyLogs();
+	// neuspelo nalaganje: trenutna scena ostane
+	g_logs.clear();
+	S.SetText( "Scene", late.c_str() );
+	const double failWorst = runFor( 10 );
+	bool keptLog           = false;
+	for( auto& l : g_logs )
+		keptLog |= l.find( "keeping the current scene" ) != std::string::npos;
+	// ista pot znova, ko datoteka obstaja (disk priklopljen kasneje)
+	if( symlink( real, late.c_str() ) != 0 )
+		return 2;
+	g_logs.clear();
+	S.SetText( "Scene", late.c_str() );
+	runFor( 40 );
+	const int retryReady = readyLogs();
+	// ista pot brez spremembe: nic
+	g_logs.clear();
+	S.SetText( "Scene", late.c_str() );
+	runFor( 10 );
+	const int sameReady = readyLogs();
+	// nov izvoz na isto pot (drug cas spremembe): nalozi znova
+	struct stat st0;
+	stat( real, &st0 );
+	struct timeval tv[ 2 ] = { { st0.st_atimespec.tv_sec, 0 }, { st0.st_mtimespec.tv_sec + 5, 0 } };
+	utimes( real, tv );
+	g_logs.clear();
+	S.SetText( "Scene", late.c_str() );
+	const double reexportWorst = runFor( 40 );
+	const int reexportReady    = readyLogs();
+	tv[ 1 ].tv_sec = st0.st_mtimespec.tv_sec;
+	tv[ 1 ].tv_usec = (int)( st0.st_mtimespec.tv_nsec / 1000 );
+	utimes( real, tv );
+	// prevelik paket (8192 x 8192 x 64 = 16 GiB) se zavrne, preden karkoli alocira
+	{
+		FILE* hf = fopen( huge.c_str(), "wb" );
+		std::string hdr = "LPK1\nwidth 8192\nheight 8192\nformat rgb9e5\ndata_offset 4096\nlayer_bytes 268435456\n";
+		for( int l = 0; l < 64; ++l )
+			hdr += "layer L" + std::to_string( l ) + "\n";
+		hdr += "end\n";
+		hdr.resize( 4096, ' ' );
+		fwrite( hdr.data(), 1, hdr.size(), hf );
+		fclose( hf );
+	}
+	g_logs.clear();
+	S.SetText( "Scene", huge.c_str() );
+	runFor( 3 );
+	bool tooLarge = false;
+	for( auto& l : g_logs )
+		tooLarge |= l.find( "scene too large" ) != std::string::npos;
+	auto logHas = [ & ]( const char* what ) {
+		bool found = false;
+		for( auto& l : g_logs )
+			found |= l.find( what ) != std::string::npos;
+		return found;
+	};
+	// pokvarjen data_offset (SIZE_MAX): brez preliva, zavrnjen kot skrajsana datoteka
+	const std::string badOff = dir + "/badoffset.lpack";
+	{
+		FILE* src = fopen( real, "rb" );
+		std::string head( 4096, ' ' );
+		const size_t got = src ? fread( &head[ 0 ], 1, head.size(), src ) : 0;
+		if( src )
+			fclose( src );
+		const size_t at = head.find( "data_offset " );
+		if( got != head.size() || at == std::string::npos )
+			return 2;
+		head.replace( at, head.find( '\n', at ) - at, "data_offset 18446744073709551615" );
+		head.resize( 4096, ' ' );
+		FILE* bf = fopen( badOff.c_str(), "wb" );
+		if( !bf )
+			return 2;
+		fwrite( head.data(), 1, head.size(), bf );
+		fclose( bf );
+		if( truncate( badOff.c_str(), st0.st_size ) != 0 )
+			return 2;
+	}
+	g_logs.clear();
+	S.SetText( "Scene", badOff.c_str() );
+	const double badOffWorst = runFor( 3 );
+	const bool badOffRejected = logHas( "file is truncated" );
+	// datoteka se med nalaganjem skrajsa (kot odklopljen disk): napaka nalaganja, ne sesutje; slika ostane
+	const std::string shrink = dir + "/shrink.lpack";
+	if( copyfile( real, shrink.c_str(), nullptr, COPYFILE_DATA ) != 0 )
+		return 2;
+	g_logs.clear();
+	S.SetText( "Scene", shrink.c_str() );
+	Frame( S, ts, 128.0f );// zacne nalaganje (najvec 2 sloja vnaprej)
+	if( truncate( shrink.c_str(), st0.st_size / 2 ) != 0 )
+		return 2;
+	double shrinkWorst = 0.0;
+	for( int i = 0; i < 80; ++i )
+	{
+		Frame( S, ts, 128.0f );
+		shrinkWorst = std::max( shrinkWorst, MaxDiff( ReadRGB( ts ), sref ) );
+		usleep( 2000 );
+	}
+	const bool readError = logHas( "read error (keeping the current scene)" );
+	const int shrinkReady = readyLogs();
+	// pretapljanje (Scene Fade 1 s): v crno sceno z enako postavitvijo (glava prave scene, podatki nicle)
+	const std::string black = dir + "/black.lpack";
+	{
+		std::vector< char > head( 4096 );
+		FILE* src        = fopen( real, "rb" );
+		const size_t got = src ? fread( head.data(), 1, head.size(), src ) : 0;
+		if( src )
+			fclose( src );
+		FILE* bf = fopen( black.c_str(), "wb" );
+		if( !bf )
+			return 2;
+		fwrite( head.data(), 1, got, bf );
+		fclose( bf );
+		if( truncate( black.c_str(), st0.st_size ) != 0 )
+			return 2;
+	}
+	auto waitReady = [ & ]() {
+		for( int i = 0; i < 400 && readyLogs() == 0; ++i )
+		{
+			Frame( S, ts, 128.0f );
+			usleep( 2000 );
+		}
+		return readyLogs();
+	};
+	auto realTime = [ & ]( int frames ) {
+		for( int i = 0; i < frames; ++i )
+		{
+			Frame( S, ts, 128.0f );
+			usleep( 16000 );
+		}
+	};
+	S.SetF( "Scene Fade", 1.0f );
+	g_logs.clear();
+	S.SetText( "Scene", black.c_str() );
+	const int blackReady = waitReady();
+	realTime( 30 );// priblizno pol pretapljanja
+	const double midRatio = MeanVal( ReadRGB( ts ) ) / std::max( MeanVal( sref ), 1e-6 );
+	realTime( 60 );
+	const double endMean = MeanVal( ReadRGB( ts ) );
+	// Scene Fade 0 = rez: takoj nazaj na isto sliko (enaka postavitev, nivoji ostanejo)
+	S.SetF( "Scene Fade", 0.0f );
+	g_logs.clear();
+	S.SetText( "Scene", sw.c_str() );
+	const int cutReady   = waitReady();
+	const double cutDiff = MaxDiff( ReadRGB( ts ), sref );
+	const int fadeFails  = ( blackReady != 1 ) + !( midRatio > 0.15 && midRatio < 0.92 ) + ( endMean > 0.002 ) + ( cutReady != 1 ) + ( cutDiff > 0.01 );
+	if( fadeFails )
+		fprintf( stderr, "scene fade: ready %d, mid ratio %.3f, end mean %.4f, cut ready %d diff %.4f\n", blackReady, midRatio, endMean, cutReady, cutDiff );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), S.inst );
+	unlink( sw.c_str() );
+	unlink( late.c_str() );
+	unlink( huge.c_str() );
+	unlink( black.c_str() );
+	unlink( badOff.c_str() );
+	unlink( shrink.c_str() );
+	const int sceneFails = ( switchWorst > 0.01 ) + ( switchReady != 1 ) + ( failWorst > 0.01 ) + !keptLog + ( retryReady != 1 ) + ( sameReady != 0 ) +
+						   ( reexportReady != 1 ) + ( reexportWorst > 0.01 ) + !tooLarge + !badOffRejected + ( badOffWorst > 0.01 ) + !readError +
+						   ( shrinkWorst > 0.01 ) + ( shrinkReady != 0 );
+	if( sceneFails )
+		fprintf( stderr, "scene switch: worst %.4f ready %d, fail worst %.4f kept %d, retry %d, same %d, reexport %d worst %.4f, too large %d, "
+				 "bad offset %d worst %.4f, read error %d worst %.4f ready %d\n",
+				 switchWorst, switchReady, failWorst, keptLog ? 1 : 0, retryReady, sameReady, reexportReady, reexportWorst, tooLarge ? 1 : 0,
+				 badOffRejected ? 1 : 0, badOffWorst, readError ? 1 : 0, shrinkWorst, shrinkReady );
+	printf( "{\"overlap_rejected\": %d, \"stall_jump\": %.5f, \"restart_diff_own\": %.5f, \"return_diff\": %.5f, "
+			"\"fade_residual\": %.7f, \"low_fps_progress\": %.4f, \"ui_fails\": %d, \"all_color_diff\": %.5f, \"all_half_from_white\": %.5f, \"chase_a_diff\": %.5f, \"chase_b_moved\": %.5f, \"ab_bri_dims\": %.5f, \"scene_switch_fails\": %d, \"scene_fade_fails\": %d, \"glerror\": %u}\n",
+			overlapRejected ? 1 : 0, stallJump, restartForeign, returnDiff, fadeResidual, lowFpsProgress, uiFails, allColorDiff, allHalfFromWhite, chaseADiff, chaseBMoved, abDimmed, sceneFails, fadeFails, glGetError() );
+	return 0;
+}
+
+int main( int argc, char** argv )
+{
+	@autoreleasepool
+	{
+		if( argc >= 2 && !strcmp( argv[ 1 ], "effects" ) )
+			return TestEffects();
+		if( argc >= 3 && !strcmp( argv[ 1 ], "params" ) )
+			return Params( argv[ 2 ] );
+		if( argc >= 5 && !strcmp( argv[ 1 ], "scenarios" ) )
+			return Scenarios( argv[ 2 ], argv[ 3 ], argv[ 4 ] );
+		if( argc >= 5 && !strcmp( argv[ 1 ], "render" ) )
+		{
+			if( !CreateContext() )
+				return 2;
+			int w = argc > 6 ? atoi( argv[ 5 ] ) : 1280, h = argc > 6 ? atoi( argv[ 6 ] ) : 720;
+			return Render( argv[ 2 ], argv[ 3 ], argv[ 4 ], w, h );
+		}
+		if( argc >= 4 && !strcmp( argv[ 1 ], "lifecycle" ) )
+			return Lifecycle( argv[ 2 ], argv[ 3 ], argc > 4 ? atoi( argv[ 4 ] ) : 5 );
+		if( argc >= 4 && !strcmp( argv[ 1 ], "bench" ) )
+		{
+			int w = argc > 5 ? atoi( argv[ 4 ] ) : 1280, h = argc > 5 ? atoi( argv[ 5 ] ) : 720;
+			int frames    = argc > 6 ? atoi( argv[ 6 ] ) : 600;
+			int instances = argc > 7 ? atoi( argv[ 7 ] ) : 1;
+			int reloads   = argc > 8 ? atoi( argv[ 8 ] ) : 0;
+			int scenario  = argc > 9 ? atoi( argv[ 9 ] ) : 0;
+			return Bench( argv[ 2 ], argv[ 3 ], w, h, frames, instances, reloads, scenario );
+		}
+		fprintf( stderr, "usage: lpm_harness effects | render <bundle> <lpack> <out.raw> [W H] | bench <bundle> <lpack> [W H frames instances reloads scenario]\n" );
+		return 1;
+	}
+}

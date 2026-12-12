@@ -1,0 +1,237 @@
+#pragma once
+// Planet6 LightPassMixer v4: FFGL source plugin, ki iz paketa .lpack (Blender light passi)
+// v realnem casu zmesa sceno kot luckarska miza.
+//
+// Model (kot grandMA3 / MagicQ):
+//  - skupine so playbacki: Dimmer, barva, Flash, stikala FX A / FX B / Col FX;
+//  - dva dimmer FX slota (Form, Rate, Size, Phase, Width, Dir) in en barvni FX (palete v OKLab),
+//    dodeljena skupinam s stikali; vrstni red izbire = skupine po vrsti;
+//  - Master, Blackout, Exposure, Tonemap, Fade (lamp fade vseh sprememb).
+//
+// Postavitev parametrov je od v4 ZAMRZNJENA: samo dodajanje na konec ali v rezervna mesta;
+// imena, tipi, skupine in privzete vrednosti se ne spreminjajo (Arena jih shrani po indeksu;
+// preveri tools/params_v4.txt).
+//
+// Pravila za hitrost (preverja tools/perf_lint.py):
+//  - v vrocih odsekih (PERF-HOT-BEGIN/END) ni alokacij, branja GL stanja, logiranja, I/O ali zaklepanja;
+//  - vrednosti parametrov so std::atomic<float> (setterje Arena klice iz MIDI/OSC niti);
+//  - passi so ena 2D array tekstura RGB9E5, deljena med vsemi instancami iste scene;
+//  - vsi efekti in barve se racunajo na CPU na pass (najvec 64 vrednosti), shader samo sesteje
+//    prizgane passe; ko se nic ne spremeni, samo kopiramo predpomnjeno sliko.
+
+#include <FFGLSDK.h>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <string>
+
+#include "Effects.h"
+#include "SceneCache.h"
+
+class LightPassMixer : public CFFGLPlugin
+{
+public:
+	static const int kMaxLayers = 64;
+	static const int kMaxGroups = 8;
+	static constexpr float kFadeOff = 0.005f;// Fade pod 5 ms = brez glajenja (enak prag za izpis "Off")
+
+	// ---- postavitev parametrov v4 (po funkciji, ne po skupini; glej tools/params_v4.txt)
+	//  1. vrh (brez skupine):    Scene, Master, Blackout, Fade, All Color (RGB), All Color Mix,
+	//                            Scene Fade (+1 skrito rezervno mesto)
+	//  2. trakovi (brez skupine): za vsako od 8 skupin Dimmer in pod njim barva (HSBA)
+	//  3. skupina "FX A", "FX B": nastavitve efekta (+2 rezervni), nato 8 stikal clanstva
+	//  4. skupina "Color FX":    nastavitve barvnega FX, Color A in B (RGB, +2 rezervni), nato 8 stikal
+	//  5. skupina "Flash":       8 stikal (+1 rezervno)
+	//  6. skupina "Output":      Exposure, Tonemap, Dither (nove globalne nastavitve gredo na konec)
+	enum TopParam : unsigned int
+	{
+		P_SCENE = 0,
+		P_MASTER,
+		P_BLACKOUT,
+		P_FADE,
+		P_ALL_R,  // splosna barva (RGB izbirnik): pri All Color Mix 100 % imajo vse skupine to barvo
+		P_ALL_G,
+		P_ALL_B,
+		P_ALL_MIX,// 0 = vsaka skupina svojo barvo, 100 = vse skupine splosno barvo (mesanje v OKLab)
+		P_SCENE_FADE,// pretapljanje ob menjavi scene v sekundah (0 = rez); nekdanje "Spare 1"
+		P_TOP_SPARE2,// rezervirano, skrito, brez ucinka
+		P_TOP_COUNT
+	};
+	// ---- trak skupine (8x): dimmer in barvni izbirnik (Arena ga narise za 4 zaporedne H/S/B/A)
+	enum StripParam : unsigned int
+	{
+		S_DIMMER = 0,
+		S_HUE,
+		S_SAT,
+		S_BRI,
+		S_ALPHA,
+		S_COUNT
+	};
+	// ---- dimmer FX (2 bloka): nastavitve, rezerva, stikala clanstva
+	enum FxParam : unsigned int
+	{
+		F_FORM = 0,
+		F_RATE,
+		F_SIZE,
+		F_PHASE,
+		F_WIDTH,
+		F_DIR,
+		F_SPARE1,
+		F_SPARE2,
+		F_MEMBERS,// prvo od 8 stikal (G1..G8)
+		F_COUNT = F_MEMBERS + kMaxGroups
+	};
+	// ---- barvni FX: nastavitve, Color B, rezerva, stikala clanstva
+	enum ColParam : unsigned int
+	{
+		C_MODE = 0,
+		C_PALETTE,
+		C_RATE,
+		C_PHASE,
+		C_SIZE,
+		C_A_R,// paleta A-B: iz Color A v Color B (RGB izbirnika)
+		C_A_G,
+		C_A_B,
+		C_B_R,
+		C_B_G,
+		C_B_B,
+		C_SPARE1,
+		C_SPARE2,
+		C_MEMBERS,
+		C_COUNT = C_MEMBERS + kMaxGroups
+	};
+	// ---- Flash: 8 stikal in rezerva
+	enum FlashParam : unsigned int
+	{
+		L_MEMBERS = 0,
+		L_SPARE1  = kMaxGroups,
+		L_COUNT
+	};
+	// ---- izhod
+	enum OutParam : unsigned int
+	{
+		O_EXPOSURE = 0,
+		O_TONEMAP,
+		O_DITHER,
+		O_COUNT
+	};
+	static const unsigned int kStripBase = P_TOP_COUNT;
+	static const unsigned int kFxBase    = kStripBase + kMaxGroups * S_COUNT;
+	static const unsigned int kColBase   = kFxBase + 2 * F_COUNT;
+	static const unsigned int kFlashBase = kColBase + C_COUNT;
+	static const unsigned int kOutBase   = kFlashBase + L_COUNT;
+	static const unsigned int kNumParams = kOutBase + O_COUNT;
+
+	static unsigned int StripId( int g, unsigned int p ) { return kStripBase + (unsigned int)g * S_COUNT + p; }
+	static unsigned int FxId( int fx, unsigned int p ) { return kFxBase + (unsigned int)fx * F_COUNT + p; }
+	static unsigned int FxMemberId( int fx, int g ) { return FxId( fx, F_MEMBERS + (unsigned int)g ); }
+	static unsigned int ColId( unsigned int p ) { return kColBase + p; }
+	static unsigned int ColMemberId( int g ) { return kColBase + C_MEMBERS + (unsigned int)g; }
+	static unsigned int FlashId( int g ) { return kFlashBase + L_MEMBERS + (unsigned int)g; }
+	static unsigned int OutId( unsigned int p ) { return kOutBase + p; }
+
+	LightPassMixer();
+	~LightPassMixer() override;
+
+	FFResult InitGL( const FFGLViewportStruct* vp ) override;
+	FFResult DeInitGL() override;
+	FFResult ProcessOpenGL( ProcessOpenGLStruct* pGL ) override;
+	unsigned int Resize( const FFGLViewportStruct* vp ) override;
+
+	FFResult SetFloatParameter( unsigned int index, float value ) override;
+	float GetFloatParameter( unsigned int index ) override;
+	FFResult SetTextParameter( unsigned int index, const char* value ) override;
+	char* GetTextParameter( unsigned int index ) override;
+	char* GetParameterDisplay( unsigned int index ) override;
+	void SetBeatInfo( float bpm, float barPhase ) override;
+
+private:
+	void AddRangedParam( unsigned int index, const char* name, float def, float lo, float hi );
+	void AddOptionParam( unsigned int index, const char* name, const char* const* names, int count, int def );
+	void AddSpareParam( unsigned int index, const char* name, const char* group );
+	void AddToggleParam( unsigned int index, const char* name, bool def, const char* group );
+	void AddRgbParam( unsigned int first, const char* name, float r, float g, float b, const char* group );
+	void BeginLoad();      // hladno: ob menjavi scene
+	void PumpScene();      // toplo: med nalaganjem najvec en sloj na frame
+	void EndSceneFade();   // hladno: konec pretapljanja, stara scena gre iz VRAM
+	int BuildPrevLights( double dt, int count );// toplo: luci stare scene med pretapljanjem
+	bool TakeGroups( const lpm::SharedScene* s );// hladno: skupine nove scene; true = enaka postavitev
+	void AnnounceReady( const lpm::SharedScene* s );
+	void ApplySceneNames();// hladno: prikazna imena in vidnost slotov
+	void UpdateModeRows(); // hladno: vrstice, ki so smiselne samo v dolocenem nacinu (Color A/B)
+	void ReleaseScene();
+	bool EnsureCache();    // hladno: (re)alokacija predpomnilnika ob spremembi velikosti
+	int BuildLights( double dt, int uploadedLayers );
+	void DrawPasses( int count, int prevCount, int soft, float dither, float offX = 0.0f, float offY = 0.0f );
+
+	float V( unsigned int id ) const { return values[ id ].load( std::memory_order_relaxed ); }
+
+	// Vrednosti vseh float parametrov (indeks = id). Atomic: setterji tecejo v drugi niti.
+	std::atomic< float > values[ kNumParams ];
+	std::atomic< bool > beatInfoSeen{ false };
+
+	// Scena (pot nastavi host, nalaganje zacnemo v GL niti)
+	std::mutex pathMutex;
+	std::string pendingPath;
+	int shownColorAB = -1;// -1 = se ni nastavljeno, sicer 0/1
+	std::atomic< bool > sceneDirty{ false };
+	std::atomic< bool > loadFailed{ false };    // zadnje nalaganje ni uspelo: isto pot lahko izberes znova
+	std::atomic< uint64_t > loadedSig{ 0 };      // podpis nalozene datoteke: nov izvoz na isto pot = ponovno nalaganje
+
+	// Menjava scene brez crnine: dokler nova scena (nextScene) ni v celoti na GPU, risemo staro.
+	lpm::SharedScene* scene     = nullptr;
+	lpm::SharedScene* nextScene = nullptr;
+	// Pretapljanje (Scene Fade): stara scena se risi z utezjo (1 - t), nova s t, v istem prehodu shaderja.
+	lpm::SharedScene* prevScene = nullptr;
+	float sceneMix  = 1.0f; // napredek pretapljanja 0..1
+	bool prevLive   = false;// enaka postavitev skupin: stara scena dobi iste (zive) nivoje kot nova
+	int prevFrozen  = 0;    // druga postavitev: stevilo zamrznjenih luci stare scene
+	float prevFrozenLights[ kMaxLayers * 4 ];
+	float prevData[ kMaxLayers * 4 ];// luci stare scene za ta frame (z utezjo)
+	bool announcedReady     = false;
+	int groupCount          = 0;
+	int groupFirst[ kMaxGroups ];
+	int groupSize[ kMaxGroups ];
+	std::string groupName[ kMaxGroups ];
+
+	// Palete v OKLab (izracunane enkrat v konstruktorju)
+	lpm::Lab paletteLab[ lpm::kPaletteCount ][ lpm::kPaletteMaxStop ];
+
+	// Stanje efektov (samo GL nit)
+	float smoothGain[ kMaxLayers * 3 ];
+	float fadeRef[ kMaxLayers ];// razdalja ob zacetku fade-a na pass (FadeStep)
+	float fxLevel[ kMaxLayers ];
+	int colIndex[ kMaxLayers ];
+	float lightsData[ kMaxLayers * 4 ];// vec4 na aktiven pass: rgb gain, indeks sloja
+	double beats = 0.0;
+	std::chrono::steady_clock::time_point lastFrame;
+	bool haveLastFrame = false;
+
+	// Predpomnilnik izhoda
+	float lastLights[ kMaxLayers * 4 ];
+	int lastCount    = -1;
+	int lastSoft     = -1;
+	float lastDither = -1.0f;
+	GLuint lastTex   = 0;
+	GLuint cacheFbo  = 0;
+	GLuint cacheTex  = 0;
+	int cacheW       = 0;
+	int cacheH       = 0;
+	int cacheFailW   = 0;// velikost, pri kateri alokacija predpomnilnika ni uspela (ne poskusamo vsak frame)
+	int cacheFailH   = 0;
+	bool cacheValid  = false;
+
+	// GL viri
+	GLuint program      = 0;
+	GLuint copyProgram  = 0;
+	GLuint vao          = 0;
+	GLint locLights     = -1;
+	GLint locPrevLights = -1;
+	GLint locPrevCount  = -1;
+	GLint locCount      = -1;
+	GLint locSoft       = -1;
+	GLint locDither     = -1;
+	GLint locFragOffset = -1;
+	GLint locCopyOffset = -1;
+};

@@ -1,0 +1,17 @@
+# build in zacasni rezultati
+ffgl/LightPassMixer/build/
+.perf/
+compile_commands.json
+__pycache__/
+*.pyc
+*.blend1
+.DS_Store
+
+# renderji in paketi (veliki, ponovno zgradljivi z blender/*.py)
+renders/
+
+# lokalne nastavitve Claude Code
+.claude/settings.local.json
+
+# indeks clangd
+.cache/

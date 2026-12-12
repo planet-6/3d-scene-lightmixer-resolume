@@ -1,0 +1,89 @@
+#!/bin/bash
+# Celoten test plugina Planet6 LightPassMixer: build, staticni pregled, efekti, natancnost slike
+# (obe poti izrisa), GL stanje (debug bundle), puscanje pomnilnika in hitrost proti mejam
+# iz tools/perf_budget.json. Testi tecejo zaporedno (nikoli dva tezka hkrati).
+# Zagon: tools/perf_check.sh        Izhod: .perf/report.json, koda 0 = PASS.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$ROOT/ffgl/LightPassMixer"
+B="$SRC/build"
+H="$B/lpm_harness"
+REL="$B/Planet6 LightPassMixer.bundle"
+DBG="$B/Planet6 LightPassMixer Debug.bundle"
+PACK="$ROOT/renders/passes/temple.lpack"
+BLENDER=/Applications/Blender.app/Contents/MacOS/Blender
+PERF="$ROOT/.perf"
+mkdir -p "$PERF"
+RES="$PERF/results.jsonl"
+: > "$RES"
+TMP="$PERF/tmp"
+rm -rf "$TMP" && mkdir -p "$TMP"
+
+fail() { echo "PERF CHECK: FAIL ($1)"; exit 1; }
+# Doda vrstico JSON z oznako v rezultate. Tece na desni strani pipe-a (v podlupini), zato ne
+# klice fail sam: vrne napako, klicatelj pa doda "|| fail", ki ustavi celo skripto.
+record() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); d["label"]=sys.argv[1]; print(json.dumps(d))' "$1" >> "$RES" 2>/dev/null; }
+
+echo "== lint"
+python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
+# host, orodja in hooki: zamenljivi znaki (pravilo iz CLAUDE.md velja za vse kodne datoteke)
+python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh "$ROOT"/tools/hooks/*.sh \
+  "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt || fail "perf_lint (tools)"
+echo "== build"
+[ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"
+BUILD_LOG=$(cmake --build "$B" -j 4 2>&1) || { echo "$BUILD_LOG" | grep -E "error" | head -20; fail "build"; }
+if echo "$BUILD_LOG" | grep -q "warning:"; then echo "$BUILD_LOG" | grep "warning:" | head; fail "compiler warnings"; fi
+[ -f "$PACK" ] || fail "missing $PACK (run blender/export_pack.py)"
+
+echo "== effects";  "$H" effects | record effects || fail "no result for effects"
+echo "== params"
+"$H" params "$REL" > "$TMP/params.txt" || fail "param table (names)"
+# Zamrznjena postavitev (v4): vsaka vrstica iz tools/params_v4.txt mora ostati enaka, nove samo
+# na konec. Izjema: rezervno mesto ("Spare") sme zamenjati nov parameter istega bloka (ista skupina).
+python3 - "$ROOT/tools/params_v4.txt" "$TMP/params.txt" <<'PY' || fail "frozen parameter layout changed (append only!)"
+import sys
+ref = open(sys.argv[1]).read().splitlines()
+cur = open(sys.argv[2]).read().splitlines()
+def spare_ok(r, c):
+    rf, cf = r.split("|"), c.split("|")
+    return "Spare" in rf[1] and rf[0] == cf[0] and rf[6] == cf[6]
+bad = [r for r, c in zip(ref, cur) if r != c and not spare_ok(r, c)] + (["missing params"] if len(cur) < len(ref) else [])
+if bad:
+    print("\n".join("changed: " + b for b in bad[:10]))
+    sys.exit(1)
+print("params: %d frozen, %d appended" % (len(ref), len(cur) - len(ref)))
+PY
+echo "== render";   "$H" render "$DBG" "$PACK" "$TMP/dbg.raw" 2>/dev/null | record render_debug || fail "no result for render_debug"
+"$H" render "$REL" "$PACK" "$TMP/rel.raw" 2>/dev/null | record render_release || fail "no result for render_release"
+for pair in "rel.raw:compare_release_cached" "rel.raw.direct:compare_release_direct" "dbg.raw:compare_debug_cached"; do
+  f="${pair%%:*}"; lab="${pair##*:}"
+  "$BLENDER" -b --factory-startup --python "$ROOT/tools/compare_render.py" -- "$TMP/$f" 1280 720 2>/dev/null \
+    | grep '^COMPARE' | sed 's/^COMPARE //' | record "$lab" || fail "no result for $lab"
+done
+# Barve in dimmer: G1 (stebri) rdeca, G4 (letve) dimmer 50 % = 0.25 linearno
+"$BLENDER" -b --factory-startup --python "$ROOT/tools/compare_render.py" -- "$TMP/rel.raw.color" 1280 720 \
+  '--gains={"col_": [1, 0, 0], "batten_": [0.25, 0.25, 0.25]}' 2>/dev/null \
+  | grep '^COMPARE' | sed 's/^COMPARE //' | record compare_release_color || fail "no result for compare_release_color"
+echo "== scenarios"
+# Pokvarjen paket: skupina Statue prekriva Column LEDs (glava iz pravega paketa, podatki redki)
+python3 - "$PACK" "$TMP/bad.lpack" <<'PY' || fail "cannot build bad.lpack"
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+head = open(src, "rb").read(4096)
+assert b"group 6 1 Statue" in head
+open(dst, "wb").write(head.replace(b"group 6 1 Statue", b"group 0 6 Statue"))
+os.truncate(dst, os.path.getsize(src))
+PY
+"$H" scenarios "$REL" "$PACK" "$TMP/bad.lpack" 2>/dev/null | record scenarios || fail "no result for scenarios"
+echo "== lifecycle"; "$H" lifecycle "$REL" "$PACK" 6 2>/dev/null | record lifecycle || fail "no result for lifecycle"
+echo "== bench"
+"$H" bench "$REL" "$PACK" 1280 720 600 1 3 0 2>/dev/null | record bench_720p_dynamic || fail "no result for bench_720p_dynamic"
+"$H" bench "$REL" "$PACK" 1280 720 600 1 0 2 2>/dev/null | record bench_720p_static || fail "no result for bench_720p_static"
+"$H" bench "$REL" "$PACK" 1920 1080 600 1 0 0 2>/dev/null | record bench_1080p_dynamic || fail "no result for bench_1080p_dynamic"
+"$H" bench "$REL" "$PACK" 1920 1080 600 2 0 0 2>/dev/null | record bench_1080p_2inst || fail "no result for bench_1080p_2inst"
+rm -rf "$TMP"
+
+python3 "$ROOT/tools/perf_eval.py"
+status=$?
+[ $status -eq 0 ] && date +%s > "$PERF/last_ok"
+exit $status

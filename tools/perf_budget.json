@@ -1,0 +1,32 @@
+{
+  "_comment": "Meje za tools/perf_check.sh. GPU: frame_ratio = cas frame-a plugina / cas floor kopije cele slike, merjeno izmenicno v istem zagonu (bloki po 100 frame-ov z glFinish, vsak izris izmenicno v drug cilj, floor brez verige odvisnosti). Razmerje je neodvisno od drugih aplikacij na GPU; absolutni ms (gpu_ms_*, frame_ms) so samo informativni. Izhodisce 12. 12. 2026 (M3 Pro, floor brez verige, vsak izris v svoj cilj): 720p dinamicno 2.9-3.7, staticno 0.85-1.2, 1080p 2.4-2.6, 2 instanci 2.2-2.4; meje ~40 % nad tem. CPU: fx_cpu_us_64_fixtures = logika plugina (efekti, barve, fade) za 64 luci brez GL, deterministicno; thread_cpu_ms = CPU cas niti (CLOCK_THREAD_CPUTIME_ID) na frame; stenski cas (cpu_ms) je samo informativen. thread_cpu_ms vkljucuje Applov GL gonilnik (0.05-0.12 ms, odvisno od obremenitve sistema).",
+  "accuracy": {
+    "mean_abs_err": 0.001,
+    "max_abs_err": 0.01
+  },
+  "effects_tests_failed": 0,
+  "bench_720p_dynamic": {
+    "frame_ratio": 5.0,
+    "load_frame_max_ms": 8.0,
+    "thread_cpu_ms_p50": 0.15
+  },
+  "bench_720p_static": {
+    "frame_ratio": 1.8,
+    "thread_cpu_ms_p50": 0.15
+  },
+  "bench_1080p_dynamic": {
+    "frame_ratio": 3.5,
+    "thread_cpu_ms_p50": 0.15
+  },
+  "bench_1080p_2inst": {
+    "frame_ratio": 3.5,
+    "thread_cpu_ms_p50": 0.15
+  },
+  "memory": {
+    "scene_overhead_mb": 12.0,
+    "second_instance_extra_mb": 12.0,
+    "reload_growth_mb": 2.0,
+    "lifecycle_growth_mb": 2.0
+  },
+  "fx_cpu_us_64_fixtures": 20.0
+}
