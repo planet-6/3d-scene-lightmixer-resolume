@@ -12,6 +12,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PERF = os.path.join(ROOT, ".perf")
 PACK = os.path.join(ROOT, "renders", "passes", "temple.lpack")
+# Najmanjse povprecje izhoda bencha (sRGB 0..1): pod tem je slika prakticno crna in meritev
+# ne bi merila mesanja passov
+MIN_OUT_MEAN = 0.02
 
 
 def pack_vram_mb():
@@ -58,14 +61,36 @@ def main():
     check("scenarios.scene_switch_fails (no black, reload, keep on error, size limit)", sc.get("scene_switch_fails"), 0)
     check("scenarios.scene_fade_fails (crossfade mixes, ends, 0 = cut)", sc.get("scene_fade_fails"), 0)
     check("scenarios.glerror", sc.get("glerror"), 0)
+    check("scenarios.process_fails", sc.get("process_fails"), 0)
+    # Glavna pot: noben ProcessOpenGL ni padel, plugin ni javil rezervne poti (predpomnilnik,
+    # shader, nalaganje, skupine, prosti tek ure) in ura sledi fazi hosta (ne privzetim 120 BPM)
     for lab in ("render_debug", "render_release"):
-        check(lab + ".glerror", res.get(lab, {}).get("glerror"), 0)
+        d = res.get(lab, {})
+        check(lab + ".glerror", d.get("glerror"), 0)
+        check(lab + ".process_fails", d.get("process_fails"), 0)
+        check(lab + ".fallback_logs", d.get("fallback_logs"), 0)
+        check(lab + ".clock_not_live (1 = free-run)", None if not d else 1 - d.get("clock_live", 0), 0)
+    lc = res.get("lifecycle", {})
+    check("lifecycle.process_fails", lc.get("process_fails"), 0)
+    check("lifecycle.fallback_logs", lc.get("fallback_logs"), 0)
 
     for lab in ("bench_720p_dynamic", "bench_720p_static", "bench_1080p_dynamic", "bench_1080p_2inst"):
         d = res.get(lab, {})
         for k, lim in budget[lab].items():
             check(lab + "." + k, d.get(k), lim)
         check(lab + ".glerror", d.get("glerror"), 0)
+        # Je meritev merila pravo pot: brez padlih frame-ov in rezervnih poti, izhod ni crn,
+        # dinamicni scenarij se spremeni v vsakem frame-u (ne kopija predpomnilnika), staticni nikoli
+        check(lab + ".process_fails", d.get("process_fails"), 0)
+        check(lab + ".fallback_logs", d.get("fallback_logs"), 0)
+        check(lab + ".black_output (1 = black)", None if not d or "out_mean_min" not in d else (1 if d["out_mean_min"] < MIN_OUT_MEAN else 0), 0)
+        if d and "verify_frames" in d:
+            if d.get("scenario") == 2:
+                check(lab + ".static_frames_changed", d["verify_changed"], 0)
+            else:
+                check(lab + ".dynamic_frames_unchanged", d["verify_frames"] - d["verify_changed"], 0)
+        else:
+            check(lab + ".verify (missing)", None, 0)
         if d:
             info.append("%s: frame %.3f ms, floor %.3f ms, gpu(query) %.3f ms, cpu wall p95 %.3f ms" % (lab, d.get("frame_ms", 0), d.get("floor_frame_ms", 0), d.get("gpu_ms_mean", 0), d.get("cpu_ms_p95", 0)))
 

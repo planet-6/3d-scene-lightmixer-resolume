@@ -74,6 +74,12 @@ def rel_err(a, b):
 def main():
     L = read_layers(EXR_PATH)
     fixtures = [n for n in L if not n.startswith("raw_") and n != "combined"]
+    # Fiksture brez skupine bi tiho izpadle iz scene.json in paketa (luc v Areni ne bi obstajala)
+    grouped = [f for fx in GROUPS.values() for f in fx]
+    ungrouped = sorted(set(fixtures) - set(grouped))
+    missing = sorted(set(grouped) - set(fixtures))
+    if ungrouped or missing:
+        raise RuntimeError("GROUPS se ne ujema z EXR: brez skupine %s, manjka v EXR %s" % (ungrouped, missing))
 
     raw_sum = sum(L["raw_" + f] for f in fixtures)
     den_sum = sum(L[f] for f in fixtures)
@@ -141,6 +147,10 @@ def main():
 
     with open(os.path.join(PASS_DIR, "verify_report.json"), "w") as fh:
         json.dump(report, fh, indent=2)
+    # Surovi passi morajo biti aditivni (mesalnik sesteva passe); sicer opozorilo, ne tiha stevilka
+    if report["raw_sum_vs_raw_combined_rel_err"] > 0.01:
+        print("WARN additivity: vsota surovih passov se razlikuje od Combined za %.2f %%"
+              % (100 * report["raw_sum_vs_raw_combined_rel_err"]))
     print("VERIFY", json.dumps({k: v for k, v in report.items() if k != "passes"}))
     for f, s in report["passes"].items():
         print("PASS", f, s)

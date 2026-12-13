@@ -29,7 +29,8 @@ static bool ParseHeader( const char* text, size_t len, LpackInfo& info, std::str
 		error = "not an LPK1 file";
 		return false;
 	}
-	bool ended = false;
+	bool ended         = false;
+	long declaredLayers = -1, declaredGroups = -1;// "layers N" / "groups N" (neobvezno)
 	while( std::getline( in, line ) )
 	{
 		if( line == "end" )
@@ -72,11 +73,21 @@ static bool ParseHeader( const char* text, size_t len, LpackInfo& info, std::str
 			std::getline( ls, g.name );
 			info.groups.push_back( g );
 		}
-		// "layers" in "groups" sta samo informativni, stevila preverimo spodaj
+		else if( key == "layers" )
+			ls >> declaredLayers;
+		else if( key == "groups" )
+			ls >> declaredGroups;
 	}
 	if( !ended )
 	{
 		error = "header without end";
+		return false;
+	}
+	// Navedeno stevilo se mora ujemati s seznamom: sicer bi tiho manjkali passi ali skupine
+	if( ( declaredLayers >= 0 && declaredLayers != (long)info.layers.size() ) || ( declaredGroups >= 0 && declaredGroups != (long)info.groups.size() ) )
+	{
+		error = "header lists " + std::to_string( info.layers.size() ) + " layers / " + std::to_string( info.groups.size() ) + " groups but declares " +
+				std::to_string( declaredLayers ) + " / " + std::to_string( declaredGroups );
 		return false;
 	}
 	if( info.width <= 0 || info.height <= 0 || info.width > 8192 || info.height > 8192 )

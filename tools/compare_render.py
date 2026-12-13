@@ -46,6 +46,7 @@ def main():
 
     inp = oiio.ImageInput.open(EXR_PATH)
     acc = None
+    matched = set()
     i = 0
     while inp.seek_subimage(i, 0):
         name = inp.spec().get_string_attribute("name")
@@ -54,9 +55,13 @@ def main():
             for prefix, g in gains.items():
                 if name.startswith(prefix):
                     px = px * np.array(g, dtype=np.float32)
+                    matched.add(prefix)
             acc = px if acc is None else acc + px
         i += 1
     inp.close()
+    # Predpona, ki ne zadane nobenega passa, bi tiho primerjala brez barve/dimmerja
+    if set(gains) - matched:
+        raise SystemExit("gains prefix matches no pass: %s" % sorted(set(gains) - matched))
     if acc.shape[0] != out.shape[0] * out.shape[1]:
         raise SystemExit("resolution mismatch: compare at pack resolution")
     acc = acc.reshape(out.shape[0], out.shape[1], 3)

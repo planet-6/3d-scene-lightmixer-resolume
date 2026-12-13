@@ -54,6 +54,32 @@ static double ThreadCpuMs()
 static FF_Main_FuncPtr g_main = nullptr;
 static std::vector< std::string > g_logs;
 static bool g_ready = false;
+static int g_processFails = 0;// FF_PROCESS_OPENGL, ki ni vrnil FF_SUCCESS (meritev bi merila prazen frame)
+
+// Vrstice loga, s katerimi plugin javi rezervno pot (predpomnilnik, shader, nalaganje, skupine,
+// prosti tek ure). Testi glavne poti zahtevajo 0, sicer bi tiho merili ali primerjali rezervno pot.
+static int FallbackLogs()
+{
+	static const char* const kMarkers[] = { "cache allocation failed", "shader", "InitGL failed", "cannot load", "no usable group",
+											"no light groups", "more than 8 groups", "free-run", "still loading" };
+	int n = 0;
+	for( const std::string& l : g_logs )
+		for( const char* m : kMarkers )
+			if( l.find( m ) != std::string::npos )
+			{
+				fprintf( stderr, "fallback log: %s\n", l.c_str() );
+				++n;
+				break;
+			}
+	return n;
+}
+static int LogCount( const char* what )
+{
+	int n = 0;
+	for( const std::string& l : g_logs )
+		n += l.find( what ) != std::string::npos ? 1 : 0;
+	return n;
+}
 
 static void LogCb( char* s )
 {
@@ -272,7 +298,8 @@ static void Frame( Plugin& pl, Target& t, float bpm )
 	bi.barPhase = (float)( bars - std::floor( bars ) );
 	Call( FF_SET_BEATINFO, P( &bi ), pl.inst );
 	ProcessOpenGLStruct pgl = { 0, nullptr, t.fbo };
-	Call( FF_PROCESS_OPENGL, P( &pgl ), pl.inst );
+	if( Call( FF_PROCESS_OPENGL, P( &pgl ), pl.inst ).UIntValue != FF_SUCCESS )
+		++g_processFails;
 	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
 	g_simTime += 1.0 / 60.0;
 }
@@ -300,6 +327,10 @@ static bool LoadScene( Plugin& pl, Target& t, const char* lpack, int& frames, do
 	totalMs = std::chrono::duration< double, std::milli >( Clock::now() - t0 ).count();
 	return g_ready;
 }
+
+static std::vector< float > ReadRGB( Target& t );
+static double MaxDiff( const std::vector< float >& a, const std::vector< float >& b );
+static double MeanVal( const std::vector< float >& a );
 
 static double Pct( std::vector< double > v, double p )
 {
@@ -494,6 +525,46 @@ static int TestEffects()
 		}
 		check( std::fabs( b - 299.0 / 60.0 * 2.0 ) < 0.05, "instance without host info keeps the clock in sync" );
 	}
+	// Nacin ure za log: LIVE takoj, prosti tek sele po 1 s, vsaka sprememba enkrat
+	{
+		BeatClock::ResetForTests();
+		float fb = 0.0f, rb = 0.0f;
+		double t = 300.0;
+		int live = 0, other = 0;
+		for( int f = 0; f < 120; ++f )
+		{
+			const double bars = ( f / 60.0 ) * 120.0 / 60.0 / 4.0;
+			BeatClock::Update( t, 120.0f, (float)( bars - std::floor( bars ) ), true );
+			const int m = BeatClock::TakeModeChange( t, fb, rb );
+			live += m == CLOCK_LIVE;
+			other += m >= 0 && m != CLOCK_LIVE;
+			t += 1.0 / 60.0;
+		}
+		check( live == 1 && other == 0, "clock mode: live reported once, no free-run at start" );
+		int freeHost = 0;
+		for( int f = 0; f < 240; ++f )// faza obstane: po 1 s prosti tek, porocilo po nadaljnji 1 s
+		{
+			BeatClock::Update( t, 128.0f, 0.25f, true );
+			freeHost += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_FREE_HOST_BPM;
+			t += 1.0 / 60.0;
+		}
+		check( freeHost == 1 && fb == 128.0f, "clock mode: frozen phase reported once with host BPM" );
+		BeatClock::ResetForTests();
+		int noHost = 0, badBpm = 0;
+		for( int f = 0; f < 90; ++f )
+		{
+			BeatClock::Update( t, 120.0f, 0.0f, false );
+			noHost += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_NO_HOST;
+			t += 1.0 / 60.0;
+		}
+		for( int f = 0; f < 90; ++f )
+		{
+			BeatClock::Update( t, std::nanf( "" ), 0.5f, true );
+			badBpm += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_BAD_BPM;
+			t += 1.0 / 60.0;
+		}
+		check( noHost == 1 && badBpm == 1 && fb == 120.0f, "clock mode: no host info and invalid BPM reported" );
+	}
 	check( BeatClock::SanitizeBpm( std::nanf( "" ) ) == 120.0f && BeatClock::SanitizeBpm( 0.0f ) == 120.0f && BeatClock::SanitizeBpm( 5000.0f ) == 999.0f,
 		   "sanitize bpm" );
 
@@ -627,7 +698,11 @@ static int Render( const char* bundle, const char* lpack, const char* out, int w
 	Frame( pl, t, 128.0f );
 	Frame( pl, t, 128.0f );
 	save( std::string( out ) + ".color" );
-	printf( "{\"render\": \"%s\", \"direct\": \"%s.direct\", \"width\": %d, \"height\": %d, \"glerror\": %u}\n", out, out, w, h, glGetError() );
+	// glavna pot: noben frame ni padel, ni rezervne poti (npr. predpomnilnik ni uspel, zato "cached"
+	// slika ne bi bila iz predpomnilnika), ura sledi fazi hosta (ne prosti tek po privzetem BPM)
+	printf( "{\"render\": \"%s\", \"direct\": \"%s.direct\", \"width\": %d, \"height\": %d, \"process_fails\": %d, \"fallback_logs\": %d, "
+			"\"clock_live\": %d, \"glerror\": %u}\n",
+			out, out, w, h, g_processFails, FallbackLogs(), LogCount( "clock follows the host bar phase" ) > 0 ? 1 : 0, glGetError() );
 	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
 	return 0;
 }
@@ -799,6 +874,28 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 	}
 	const double framePluginMs = Pct( blockPlugin, 0.5 ), frameFloorMs = Pct( blockFloor, 0.5 );
 	double fpEnd  = FootprintMB();
+
+	// Je meritev merila pravo pot? Po meritvi (ne vpliva na case) vsaka instanca narise se nekaj
+	// frame-ov: izhod ne sme biti crn, dinamicni scenarij se mora spremeniti v vsakem frame-u
+	// (sicer bi merili kopijo iz predpomnilnika), staticni v nobenem.
+	const int kVerify = 8;
+	int verifyChanged = 0;
+	double outMeanMin = 1e9;
+	{
+		std::vector< float > prevPx, curPx;
+		for( auto& pl : pls )
+		{
+			for( int i = 0; i <= kVerify; ++i )
+			{
+				Frame( pl, t, 128.0f );
+				curPx = ReadRGB( t );
+				if( i > 0 && MaxDiff( curPx, prevPx ) > 1e-4 )
+					++verifyChanged;
+				prevPx.swap( curPx );
+			}
+			outMeanMin = std::min( outMeanMin, MeanVal( prevPx ) );
+		}
+	}
 	for( auto& pl : pls )
 		Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
 	glFinish();
@@ -815,12 +912,13 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"load_frames\": %d, \"load_total_ms\": %.1f, \"load_frame_max_ms\": %.2f, "
 			"\"first_frame_ms\": %.1f, \"reloads\": %d, \"reload_frame_max_ms\": %.2f, \"scenario\": %d, "
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
-			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, \"glerror\": %u}\n",
+			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
+			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"glerror\": %u}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
 			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
-			fpEnd, fpFreed, ResidentMB(), glGetError() );
+			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), glGetError() );
 	return 0;
 }
 
@@ -848,8 +946,9 @@ static int Lifecycle( const char* bundle, const char* lpack, int cycles )
 		glFinish();
 		fp.push_back( FootprintMB() );
 	}
-	printf( "{\"mode\": \"lifecycle\", \"cycles\": %d, \"footprint_first_mb\": %.1f, \"footprint_last_mb\": %.1f, \"growth_mb\": %.1f}\n", cycles,
-			fp.front(), fp.back(), fp.back() - fp.front() );
+	printf( "{\"mode\": \"lifecycle\", \"cycles\": %d, \"footprint_first_mb\": %.1f, \"footprint_last_mb\": %.1f, \"growth_mb\": %.1f, "
+			"\"process_fails\": %d, \"fallback_logs\": %d}\n",
+			cycles, fp.front(), fp.back(), fp.back() - fp.front(), g_processFails, FallbackLogs() );
 	return 0;
 }
 
@@ -1336,8 +1435,8 @@ static int Scenarios( const char* bundle, const char* lpack, const char* badLpac
 				 switchWorst, switchReady, failWorst, keptLog ? 1 : 0, retryReady, sameReady, reexportReady, reexportWorst, tooLarge ? 1 : 0,
 				 badOffRejected ? 1 : 0, badOffWorst, readError ? 1 : 0, shrinkWorst, shrinkReady );
 	printf( "{\"overlap_rejected\": %d, \"stall_jump\": %.5f, \"restart_diff_own\": %.5f, \"return_diff\": %.5f, "
-			"\"fade_residual\": %.7f, \"low_fps_progress\": %.4f, \"ui_fails\": %d, \"all_color_diff\": %.5f, \"all_half_from_white\": %.5f, \"chase_a_diff\": %.5f, \"chase_b_moved\": %.5f, \"ab_bri_dims\": %.5f, \"scene_switch_fails\": %d, \"scene_fade_fails\": %d, \"glerror\": %u}\n",
-			overlapRejected ? 1 : 0, stallJump, restartForeign, returnDiff, fadeResidual, lowFpsProgress, uiFails, allColorDiff, allHalfFromWhite, chaseADiff, chaseBMoved, abDimmed, sceneFails, fadeFails, glGetError() );
+			"\"fade_residual\": %.7f, \"low_fps_progress\": %.4f, \"ui_fails\": %d, \"all_color_diff\": %.5f, \"all_half_from_white\": %.5f, \"chase_a_diff\": %.5f, \"chase_b_moved\": %.5f, \"ab_bri_dims\": %.5f, \"scene_switch_fails\": %d, \"scene_fade_fails\": %d, \"process_fails\": %d, \"glerror\": %u}\n",
+			overlapRejected ? 1 : 0, stallJump, restartForeign, returnDiff, fadeResidual, lowFpsProgress, uiFails, allColorDiff, allHalfFromWhite, chaseADiff, chaseBMoved, abDimmed, sceneFails, fadeFails, g_processFails, glGetError() );
 	return 0;
 }
 

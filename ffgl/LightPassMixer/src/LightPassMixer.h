@@ -178,6 +178,8 @@ private:
 	std::atomic< bool > sceneDirty{ false };
 	std::atomic< bool > loadFailed{ false };    // zadnje nalaganje ni uspelo: isto pot lahko izberes znova
 	std::atomic< uint64_t > loadedSig{ 0 };      // podpis nalozene datoteke: nov izvoz na isto pot = ponovno nalaganje
+	std::chrono::steady_clock::time_point loadStart;// zacetek nalaganja (log, ce traja vec kot 10 s)
+	bool slowLoadLogged = true;
 
 	// Menjava scene brez crnine: dokler nova scena (nextScene) ni v celoti na GPU, risemo staro.
 	lpm::SharedScene* scene     = nullptr;

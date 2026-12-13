@@ -17,6 +17,11 @@ struct ClockState
 	double stillFor    = 0.0;
 	bool live          = false;
 	double lastHost    = -1.0e9;// cas zadnje posodobitve z informacijo hosta
+	int mode           = -1;// -1 = se ni izracunan (prvi Update nastavi tudi modeSince)
+	int reportedMode   = -1;// zadnji nacin, ki je sel v log (-1 = se noben)
+	double modeSince   = 0.0;
+	float freeBpm      = 120.0f;
+	float rawBpm       = 120.0f;
 };
 ClockState g_clock;
 }// namespace
@@ -83,7 +88,30 @@ double BeatClock::Update( double nowSec, float bpm, float barPhase, bool hostSee
 		c.barCount = std::floor( c.beats / 4.0 );
 	}
 	c.lastBarPhase = phaseOk ? barPhase : -1.0f;
+
+	// nacin za log (brez logiranja tukaj: porocilo prevzame TakeModeChange)
+	const int mode = c.live ? CLOCK_LIVE : ( c.lastHost < -1.0e8 ? CLOCK_NO_HOST : ( safeBpm != bpm ? CLOCK_BAD_BPM : CLOCK_FREE_HOST_BPM ) );
+	if( mode != c.mode )
+	{
+		c.mode      = mode;
+		c.modeSince = nowSec;
+	}
+	c.freeBpm = safeBpm;
+	c.rawBpm  = bpm;
 	return c.beats;
+}
+
+int BeatClock::TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut )
+{
+	ClockState& c = g_clock;
+	if( !c.initialised || c.mode == c.reportedMode )
+		return -1;
+	if( c.mode != CLOCK_LIVE && nowSec - c.modeSince < 1.0 )
+		return -1;
+	c.reportedMode = c.mode;
+	bpmOut         = c.freeBpm;
+	rawBpmOut      = c.rawBpm;
+	return c.mode;
 }
 // PERF-HOT-END
 

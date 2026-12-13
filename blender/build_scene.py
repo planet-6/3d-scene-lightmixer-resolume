@@ -311,7 +311,9 @@ def setup_render(scene, lightgroups):
         for d in prefs.devices:
             d.use = True
         scene.cycles.device = "GPU"
-    except Exception:
+    except Exception as exc:
+        # rezervna pot naj bo vidna: CPU render je veliko pocasnejsi
+        print("WARN: Metal GPU ni na voljo (%s), Cycles renderira na CPU" % exc)
         scene.cycles.device = "CPU"
 
     scene.render.resolution_x = 1280

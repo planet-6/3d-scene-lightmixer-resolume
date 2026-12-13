@@ -151,11 +151,29 @@ static GLuint LinkProgram( const char* vsSrc, const char* fsSrc )
 	glGetProgramiv( prog, GL_LINK_STATUS, &ok );
 	if( !ok )
 	{
-		FFGLLog::LogToHost( "Planet6 LightPassMixer: shader link failed" );
+		char log[ 2048 ] = { 0 };
+		glGetProgramInfoLog( prog, sizeof( log ), nullptr, log );
+		FFGLLog::LogToHost( ( std::string( "Planet6 LightPassMixer: shader link failed: " ) + log ).c_str() );
 		glDeleteProgram( prog );
 		return 0;
 	}
 	return prog;
+}
+
+// Nacin skupne ure v log (hladno: samo ob spremembi, enkrat za vse instance). Brez tega bi FX
+// tiho tekli po privzetih 120 BPM, ce host ne poslje SetBeatInfo, in test pri 120 ne bi nic dokazal.
+static void ReportClockMode( int mode, float freeBpm, float rawBpm )
+{
+	char msg[ 192 ];
+	if( mode == lpm::CLOCK_LIVE )
+		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock follows the host bar phase" );
+	else if( mode == lpm::CLOCK_FREE_HOST_BPM )
+		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: host bar phase is not moving (transport stopped?), FX free-run at %.1f BPM", freeBpm );
+	else if( mode == lpm::CLOCK_NO_HOST )
+		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: no beat info from the host, FX free-run at the default %.1f BPM", freeBpm );
+	else
+		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: host sent an invalid BPM (%g), FX free-run at %.1f BPM", rawBpm, freeBpm );
+	FFGLLog::LogToHost( msg );
 }
 
 // ------------------------------------------------------------------ parametri
@@ -327,6 +345,8 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 	copyProgram = LinkProgram( kVertexShader, kCopyFragmentShader );
 	if( !program || !copyProgram )
 	{
+		FFGLLog::LogToHost( !program ? "Planet6 LightPassMixer: InitGL failed (mix shader), the instance is not created"
+									 : "Planet6 LightPassMixer: InitGL failed (cache copy shader), the instance is not created" );
 		DeInitGL();
 		return FF_FAIL;
 	}
@@ -478,6 +498,8 @@ void LightPassMixer::BeginLoad()
 	}
 	loadFailed.store( false );
 	loadedSig.store( s->sig );
+	loadStart      = std::chrono::steady_clock::now();
+	slowLoadLogged = false;
 	if( scene )
 	{
 		nextScene = s;// zamenjamo, ko bo nalozena (PumpScene)
@@ -509,6 +531,16 @@ bool LightPassMixer::TakeGroups( const lpm::SharedScene* s )
 		groupName[ g ]  = G.name;
 	}
 	groupCount = n;
+	// Passi zunaj uporabnih skupin ostanejo vedno temni: "ready" v logu tega ne bi pokazal
+	int covered = 0;
+	for( int g = 0; g < n; ++g )
+		covered += groupSize[ g ];
+	if( n == 0 )
+		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: " + s->path + " has no light groups, nothing can be lit (check the export)" ).c_str() );
+	else if( covered < s->layers )
+		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: " + std::to_string( s->layers - covered ) + " of " + std::to_string( s->layers ) +
+							  " passes in " + s->path + " are in no usable group and stay dark" )
+								.c_str() );
 	return same;
 }
 
@@ -522,6 +554,15 @@ void LightPassMixer::AnnounceReady( const lpm::SharedScene* s )
 
 void LightPassMixer::PumpScene()
 {
+	// Nalaganje, ki se ne premakne (zataknjen omrezni disk), bi sicer tiho obdrzalo staro sceno
+	const lpm::SharedScene* loading = nextScene ? nextScene : scene;
+	if( !slowLoadLogged && std::chrono::steady_clock::now() - loadStart > std::chrono::seconds( 10 ) )
+	{
+		slowLoadLogged = true;
+		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: still loading " + loading->path + " after 10 s (" + std::to_string( loading->uploaded.load() ) + " of " +
+							  std::to_string( loading->layers ) + " passes on the GPU)" + ( nextScene ? ", keeping the current scene" : "" ) )
+								.c_str() );
+	}
 	if( nextScene )
 	{
 		if( nextScene->Failed() )
@@ -897,6 +938,10 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	haveLastFrame = true;
 
 	beats               = BeatClock::Update( nowSec, bpm, barPhase, beatInfoSeen.load( std::memory_order_relaxed ) );
+	float clockBpm = 0.0f, rawBpm = 0.0f;
+	const int clockMode = BeatClock::TakeModeChange( nowSec, clockBpm, rawBpm );
+	if( clockMode >= 0 )
+		ReportClockMode( clockMode, clockBpm, rawBpm );// hladno: samo ob spremembi nacina ure
 	const int uploaded  = scene ? scene->uploaded.load( std::memory_order_relaxed ) : 0;
 	const GLuint tex    = scene ? scene->tex : 0;
 	const int count     = BuildLights( dt, uploaded );

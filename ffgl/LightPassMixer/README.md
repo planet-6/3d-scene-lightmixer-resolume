@@ -74,6 +74,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 
 - One process-wide clock follows Arena's `SetBeatInfo`, so every instance and every look clip is phase-locked.
 - The clock checks the BPM, and if barPhase stays frozen for more than 1 s it counts time from BPM instead. In that free-run mode it counts the whole elapsed time (also across Arena stalls, capped at 10 s), so chases stay on the tempo grid.
+- Every clock mode change is logged once per process: "clock follows the host bar phase", or "FX free-run at N BPM" with the reason (transport stopped, no beat info from the host, invalid BPM). A free-run mode is logged after it has lasted 1 s.
 
 ### Looks
 
@@ -92,6 +93,8 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - If the group names differ at the same slot, the log warns ("group 3 is now ..."). Keep the group order identical in every export.
 - Choosing the same path again reloads it when the last load failed (disk not mounted) or when the file is newer (re-exported from Blender). The scene cache compares mtime, size and inode, so instances that still use the old export keep it until they release it.
 - A failed load keeps the current scene on the output (log: "keeping the current scene").
+- A load that has not finished after 10 s is logged once ("still loading ... k of n passes on the GPU").
+- Passes that are in no group (or in a group beyond 8) can never be lit; the log says how many. A header whose `layers` / `groups` count does not match its lists is rejected.
 - A pack above 3 GiB of passes is rejected before any allocation, and a failed GPU allocation is reported instead of continuing.
 - The crossfade mixes both scenes in linear light in the same shader pass (old scene weight 1 - t, new t, smoothstep curve), like both rigs lit at once. It costs the lit passes of both scenes only while it runs; no extra framebuffer.
   - Same group layout: the old scene gets the same live levels as the new one, so FX keep running through the fade.
@@ -131,6 +134,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - a GL-state check with the FFGL_DEBUG bundle;
   - leak tests (reload and lifecycle);
   - benchmarks at 720p and 1080p, and with 2 instances.
+- Every test of the main path also checks that it really ran: no `ProcessOpenGL` failed, the plugin logged no fallback (cache allocation, shader, load, groups, clock free-run), the render run's clock followed the host phase, and each benchmark's output is not black and changes in every frame (dynamic) or in none (static), so a timing cannot be a cached copy or an empty frame.
 - Limits are in `tools/perf_budget.json`. The report is written to `.perf/report.json`.
 - **How performance is measured** (robust to other apps using the GPU or CPU):
   - **GPU:** `frame_ratio` is the plugin frame time divided by a full-screen copy pass (the "floor").
