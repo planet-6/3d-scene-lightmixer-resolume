@@ -28,12 +28,12 @@ echo "== lint"
 python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
 # host, orodja in hooki: zamenljivi znaki (pravilo iz CLAUDE.md velja za vse kodne datoteke)
 python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh "$ROOT"/tools/hooks/*.sh \
-  "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt || fail "perf_lint (tools)"
+  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt || fail "perf_lint (tools)"
 echo "== build"
 [ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"
 BUILD_LOG=$(cmake --build "$B" -j 4 2>&1) || { echo "$BUILD_LOG" | grep -E "error" | head -20; fail "build"; }
 if echo "$BUILD_LOG" | grep -q "warning:"; then echo "$BUILD_LOG" | grep "warning:" | head; fail "compiler warnings"; fi
-[ -f "$PACK" ] || fail "missing $PACK (run blender/export_pack.py)"
+[ -f "$PACK" ] || fail "missing $PACK (run tools/test_scene/make_test_pack.sh)"
 
 echo "== effects";  "$H" effects | record effects || fail "no result for effects"
 echo "== params"

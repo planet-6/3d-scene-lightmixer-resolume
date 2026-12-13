@@ -1,5 +1,6 @@
 # V repozitoriju je samo, kar potrebuje plugin: izvorna koda, harness, SDK, orodja in hooki,
-# skripte blender/*.py (dokumentirana pot do .lpack) in dokumentacija (ffgl/LightPassMixer/README.md).
+# skripte blender/*.py (dokumentirana pot do .lpack), testna scena tools/test_scene/ in dokumentacija
+# (ffgl/LightPassMixer/README.md).
 # Uporabniski material (Blender scene, renderji, paketi) ostane samo na disku.
 
 # build in zacasni rezultati
@@ -11,7 +12,7 @@ compile_commands.json
 __pycache__/
 *.pyc
 
-# Blender scene in varnostne kopije (temple.blend ponovno zgradi blender/build_scene.py)
+# Blender scene in varnostne kopije (testni temple.blend ponovno zgradi tools/test_scene/make_test_pack.sh)
 *.blend
 *.blend[0-9]
 *.blend[0-9][0-9]

@@ -1,24 +1,23 @@
 """
-Zgradi preprosto testno sceno templja za light passe.
+Testna scena templja (fiksture za tools/perf_check.sh), ni del uporabniskega postopka.
 
-Scena: tla, strop, stranski in zadnja stena z dvema oknoma, 6 stebrov z LED cevmi,
-kip (Suzanne) na podstavku, 4 stropne letve, rahla meglica in fiksna kamera.
-Vse luci so bele; vsaka fikstura ima svojo Cycles light group, da lahko kasneje
-v mesalniku (Resolume, FFGL, TD) delamo chase po posameznih lucih.
+Zgradi preprosto dvorano: tla, strop, stranski in zadnja stena z dvema oknoma, 6 stebrov z LED
+cevmi, kip (Suzanne) na podstavku, 4 stropne letve, rahla meglica in fiksna kamera. Vse luci so
+bele; vsaka fikstura (in svet, "ambient") ima svojo Cycles light group, 14 skupaj. Kot pravi
+uporabnik nastavi tudi render (Cycles na GPU, resolucija, samples, Standard view, brez clampa).
+Skupine za mesalnik so v temple.groups.json poleg te skripte.
 
-Zagon v odprtem Blenderju (MCP ali Text Editor):
-    exec(open("/Users/gregor/Documents/world_lights_resolume/blender/build_scene.py").read())
-Ali v ozadju:
-    blender -b --python blender/build_scene.py
+Celoten testni paket naredi tools/test_scene/make_test_pack.sh. Rocno:
+    blender -b --factory-startup --python tools/test_scene/build_temple.py -- \
+        --blend renders/passes/temple.blend [--res 1280x720] [--samples 128]
 """
 
+import argparse
 import math
 import os
+import sys
 
 import bpy
-
-PROJECT_DIR = "/Users/gregor/Documents/world_lights_resolume"
-BLEND_PATH = os.path.join(PROJECT_DIR, "blender", "temple.blend")
 
 # Mere dvorane v metrih
 HALL_HALF_W = 6.0      # stranski steni na x = +-6
@@ -289,8 +288,6 @@ def build():
     cam.location = (0, -9.0, 1.7)
     _aim(cam, (0, 10.0, 2.9))
     scene.camera = cam
-
-    setup_render(scene, lightgroups)
     return lightgroups
 
 
@@ -301,27 +298,17 @@ def _aim(ob, target):
     ob.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
-def setup_render(scene, lightgroups):
-    """Cycles, 720p, Standard view, clamp 0, light groups in denoising podatki."""
+def setup_render(scene, lightgroups, res, samples):
+    """Cycles na GPU, Standard view, brez clampa, light groups v view layerju."""
     scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    try:
-        prefs.compute_device_type = "METAL"
-        prefs.get_devices()
-        for d in prefs.devices:
-            d.use = True
-        scene.cycles.device = "GPU"
-    except Exception as exc:
-        # rezervna pot naj bo vidna: CPU render je veliko pocasnejsi
-        print("WARN: Metal GPU ni na voljo (%s), Cycles renderira na CPU" % exc)
-        scene.cycles.device = "CPU"
-
-    scene.render.resolution_x = 1280
-    scene.render.resolution_y = 720
+    # Napravo (Metal) izbere uporabnik v Preferences; brez nje Cycles renderira na CPU
+    scene.cycles.device = "GPU"
+    scene.render.resolution_x, scene.render.resolution_y = res
     scene.render.resolution_percentage = 100
-    scene.cycles.samples = 128
+    scene.render.filepath = "//render_"         # glavna slika poleg .blend (paket je ne rabi)
+    scene.cycles.samples = samples
     scene.cycles.use_adaptive_sampling = True
-    scene.cycles.use_denoising = False          # denoise po passih v kompozitorju
+    scene.cycles.use_denoising = False          # denoise po passih v kompozitorju (setup_passes.py)
     scene.cycles.sample_clamp_direct = 0.0
     scene.cycles.sample_clamp_indirect = 0.0
     scene.cycles.max_bounces = 6
@@ -338,11 +325,23 @@ def setup_render(scene, lightgroups):
     for name in lightgroups:
         if name not in existing:
             vl.lightgroups.add(name=name)
-    vl.cycles.denoising_store_passes = True
 
 
-if __name__ == "__main__" or True:
+def main():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser(prog="build_temple.py")
+    ap.add_argument("--blend", required=True, help="kam shraniti sceno (.blend)")
+    ap.add_argument("--res", default="1280x720", help="resolucija SxV (perf_check pricakuje 1280x720)")
+    ap.add_argument("--samples", type=int, default=128)
+    args = ap.parse_args(argv)
+    res = tuple(int(v) for v in args.res.lower().split("x"))
+
     groups = build()
-    bpy.ops.wm.save_as_mainfile(filepath=BLEND_PATH)
-    result = {"lightgroups": groups, "saved": BLEND_PATH,
-              "objects": len(bpy.data.objects), "device": bpy.context.scene.cycles.device}
+    setup_render(bpy.context.scene, groups, res, args.samples)
+    path = os.path.abspath(args.blend)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    print("TEMPLE", {"lightgroups": len(groups), "saved": path, "res": res, "samples": args.samples})
+
+
+main()

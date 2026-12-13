@@ -1,6 +1,9 @@
 """
 Izvoz light passov v paket .lpack za FFGL plugin LightPass Mixer.
 
+Prebere scene.json (iz verify_passes.py) in denoisane passe iz multilayer EXR v isti mapi
+ter zapise paket atomarno (<ime>.lpack.tmp, nato preimenovanje).
+
 Format (verzija 1):
   - besedilna glava (ASCII, vrstice), zakljucena z vrstico "end",
     dopolnjena z nicelnimi bajti do odmika DATA_ALIGN (4096, poravnano na stran);
@@ -27,42 +30,63 @@ Zakaj RGB9E5: pol manj VRAM kot RGBA16F (4 namesto 8 bajtov), ohrani vrednosti n
 GPU ga filtrira nativno in ga nalozimo brez pretvorbe na CPU (GL_UNSIGNED_INT_5_9_9_9_REV).
 
 Zagon:
-    blender -b --factory-startup --python blender/export_pack.py
+    blender -b scena.blend --python blender/export_pack.py [-- --out PAKET.lpack]
+    blender -b --factory-startup --python blender/export_pack.py -- --dir MAPA [--out PAKET.lpack]
+Mapa je privzeto izhodna mapa iz setup_passes.py (vozlisce LPM_EXR odprte scene), paket
+privzeto MAPA/<ime .blend>.lpack.
 """
 
+import argparse
 import json
 import os
+import sys
 
+import bpy
 import numpy as np
 import OpenImageIO as oiio
 
-PROJECT_DIR = "/Users/gregor/Documents/world_lights_resolume"
-PASS_DIR = os.path.join(PROJECT_DIR, "renders", "passes")
-EXR_PATH = os.path.join(PASS_DIR, "exr", "lightpasses0001.exr")
-SCENE_JSON = os.path.join(PASS_DIR, "scene.json")
-OUT_PATH = os.path.join(PASS_DIR, "temple.lpack")
+EXR_NODE = "LPM_EXR"             # vozlisce iz setup_passes.py
 DATA_ALIGN = 4096
+# Meje plugina (LpackFile.cpp, LightPassMixer)
+MAX_SIZE = 8192
+MAX_LAYERS = 64
+MAX_GROUPS = 8
+MAX_BYTES = 3 << 30
+# Pas vrstic na korak: pakiranje porabi ~270 B na piksel (float64 vmesni rezultati),
+# 2**20 pikslov je torej ~300 MB ne glede na resolucijo (cela 8K plast bi bila ~18 GB)
+BAND_PIXELS = 1 << 20
 
 
-def read_layers(path, wanted):
-    """Prebere samo zahtevane plasti iz multilayer EXR (float32 RGB, vrstice od zgoraj)."""
-    inp = oiio.ImageInput.open(path)
-    if inp is None:
-        raise RuntimeError(oiio.geterror())
-    out = {}
-    i = 0
-    while inp.seek_subimage(i, 0):
-        spec = inp.spec()
-        name = spec.get_string_attribute("name")
-        if name in wanted:
-            px = inp.read_image(i, 0, 0, 3, "float")
-            out[name] = np.asarray(px, dtype=np.float32).reshape(spec.height, spec.width, 3)
-        i += 1
-    inp.close()
-    missing = [n for n in wanted if n not in out]
-    if missing:
-        raise RuntimeError("V EXR manjkajo plasti: %s" % missing)
-    return out
+class LpmStop(RuntimeError):
+    """Napaka, ki jo skripta sporoci sama (sporocilo je ze jasno)."""
+
+
+def stop(msg):
+    """Izpise napako in ustavi skripto; v ozadju z izhodno kodo 1."""
+    msg = "LPM export: ustavljeno: " + msg
+    if bpy.app.background:
+        print(msg)
+        sys.exit(1)
+    raise LpmStop(msg)
+
+
+def parse_args():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser(prog="export_pack.py")
+    ap.add_argument("--dir", help="mapa s scene.json in EXR (privzeto izhodna mapa odprte .blend)")
+    ap.add_argument("--out", help="pot paketa (privzeto <mapa>/<ime>.lpack)")
+    return ap.parse_args(argv)
+
+
+def pass_dir():
+    """Izhodna mapa iz vozlisca LPM_EXR odprte scene."""
+    if not bpy.data.filepath:
+        stop("odpri .blend, na kateri je tekel setup_passes.py, ali podaj --dir MAPA")
+    tree = bpy.context.scene.compositing_node_group
+    node = tree.nodes.get(EXR_NODE) if tree else None
+    if node is None:
+        stop("v kompozitorju ni vozlisca %s: najprej pozeni setup_passes.py" % EXR_NODE)
+    return bpy.path.abspath(node.directory)
 
 
 def pack_rgb9e5(rgb):
@@ -92,51 +116,106 @@ def unpack_rgb9e5(p):
 
 
 def main():
-    with open(SCENE_JSON) as fh:
+    args = parse_args()
+    src_dir = os.path.abspath(args.dir) if args.dir else pass_dir()
+    scene_path = os.path.join(src_dir, "scene.json")
+    if not os.path.exists(scene_path):
+        stop("ni %s: najprej pozeni verify_passes.py" % scene_path)
+    with open(scene_path) as fh:
         scene = json.load(fh)
+    exr_path = os.path.join(src_dir, scene["exr"])
+    out_path = os.path.abspath(args.out) if args.out else os.path.join(src_dir, scene["name"] + ".lpack")
+
     # Sloji po vrsti skupin, da so fiksture skupine zaporedne
-    layer_ids = [fx["id"] for g in scene["groups"] for fx in g["fixtures"]]
-    L = read_layers(EXR_PATH, set(layer_ids))
-    h, w, _ = L[layer_ids[0]].shape
+    groups = scene["groups"]
+    layer_ids = [fx["id"] for g in groups for fx in g["fixtures"]]
+    inp = oiio.ImageInput.open(exr_path)
+    if inp is None:
+        stop(oiio.geterror())
+    index = {}
+    i = 0
+    while inp.seek_subimage(i, 0):
+        index[inp.spec().get_string_attribute("name")] = i
+        i += 1
+    missing = [n for n in layer_ids if n not in index]
+    if missing:
+        stop("v EXR manjkajo plasti: %s" % missing)
+    inp.seek_subimage(index[layer_ids[0]], 0)
+    w, h, y_org = inp.spec().width, inp.spec().height, inp.spec().y
     layer_bytes = w * h * 4
+
+    problems = []
+    if w > MAX_SIZE or h > MAX_SIZE:
+        problems.append("resolucija %dx%d (najvec %d)" % (w, h, MAX_SIZE))
+    if len(layer_ids) > MAX_LAYERS:
+        problems.append("%d passov (najvec %d)" % (len(layer_ids), MAX_LAYERS))
+    if len(set(layer_ids)) != len(layer_ids):
+        problems.append("pass v vec skupinah")
+    if len(groups) > MAX_GROUPS:
+        problems.append("%d skupin (najvec %d)" % (len(groups), MAX_GROUPS))
+    if len(layer_ids) * layer_bytes > MAX_BYTES:
+        problems.append("%.1f GiB passov (najvec 3 GiB)" % (len(layer_ids) * layer_bytes / 2**30))
 
     lines = ["LPK1", "width %d" % w, "height %d" % h, "format rgb9e5",
              "data_offset %d" % DATA_ALIGN, "layer_bytes %d" % layer_bytes,
              "layers %d" % len(layer_ids)]
     lines += ["layer %s" % n for n in layer_ids]
-    lines.append("groups %d" % len(scene["groups"]))
+    lines.append("groups %d" % len(groups))
     first = 0
-    for g in scene["groups"]:
+    for g in groups:
         n = len(g["fixtures"])
         lines.append("group %d %d %s" % (first, n, g["name"]))
         first += n
     lines.append("end")
-    header = ("\n".join(lines) + "\n").encode("ascii")
-    if len(header) > DATA_ALIGN:
-        raise RuntimeError("Glava je predolga")
+    text = "\n".join(lines) + "\n"
+    if not text.isascii():
+        problems.append("imena skupin in light groups morajo biti ASCII")
+    elif len(text) > DATA_ALIGN:
+        problems.append("glava je predolga (%d B, najvec %d): manj ali krajsa imena" % (len(text), DATA_ALIGN))
+    if problems:
+        stop("; ".join(problems))
+    header = text.encode("ascii")
 
+    # Sloje pakiramo po enega in v pasovih vrstic. Paket ima vrstice od spodaj navzgor (OpenGL),
+    # zato beremo pasove od dna slike proti vrhu in vsak pas obrnemo.
+    rows = max(1, BAND_PIXELS // w)
     max_rel = 0.0
-    with open(OUT_PATH + ".tmp", "wb") as fh:
+    with open(out_path + ".tmp", "wb") as fh:
         fh.write(header + b"\0" * (DATA_ALIGN - len(header)))
         for n in layer_ids:
-            img = L[n][::-1]                       # vrstice od spodaj navzgor (OpenGL)
-            packed = pack_rgb9e5(img)
-            # Kontrola kvantizacije: relativna napaka glede na najsvetlejsi kanal piksla
-            back = unpack_rgb9e5(packed)
-            ref = np.clip(img, 0, None).astype(np.float64)
-            denom = np.maximum(ref.max(axis=-1, keepdims=True), 1e-6)
-            mask = ref.max(axis=-1) > 1e-4
-            if mask.any():
-                max_rel = max(max_rel, float((np.abs(back - ref) / denom)[mask].max()))
-            fh.write(packed.tobytes())
-    os.replace(OUT_PATH + ".tmp", OUT_PATH)
+            idx = index[n]
+            inp.seek_subimage(idx, 0)
+            if (inp.spec().width, inp.spec().height) != (w, h):
+                stop("plast %s ima drugo resolucijo" % n)
+            for y1 in range(h, 0, -rows):
+                y0 = max(0, y1 - rows)
+                inp.seek_subimage(idx, 0)
+                px = inp.read_scanlines(idx, 0, y_org + y0, y_org + y1, 0, 0, 3, "float")
+                img = np.asarray(px, dtype=np.float32).reshape(y1 - y0, w, 3)[::-1]
+                packed = pack_rgb9e5(img)
+                # Kontrola kvantizacije: relativna napaka glede na najsvetlejsi kanal piksla
+                back = unpack_rgb9e5(packed)
+                ref = np.clip(img, 0, None).astype(np.float64)
+                denom = np.maximum(ref.max(axis=-1, keepdims=True), 1e-6)
+                mask = ref.max(axis=-1) > 1e-4
+                if mask.any():
+                    max_rel = max(max_rel, float((np.abs(back - ref) / denom)[mask].max()))
+                fh.write(packed.tobytes())
+    inp.close()
+    os.replace(out_path + ".tmp", out_path)
 
-    size = os.path.getsize(OUT_PATH)
+    size = os.path.getsize(out_path)
     print("PACK", json.dumps({
-        "path": OUT_PATH, "size_mb": round(size / 2**20, 2), "width": w, "height": h,
-        "layers": len(layer_ids), "vram_mb": round(len(layer_ids) * layer_bytes / 2**20, 2),
+        "path": out_path, "size_mb": round(size / 2**20, 2), "width": w, "height": h,
+        "layers": len(layer_ids), "groups": len(groups),
+        "vram_mb": round(len(layer_ids) * layer_bytes / 2**20, 2),
         "rgb9e5_max_rel_err": round(max_rel, 5),
     }))
 
 
-main()
+try:
+    main()
+except LpmStop:
+    raise
+except Exception as exc:                     # nepricakovana napaka: jasno sporocilo in koda 1
+    stop("%s: %s" % (type(exc).__name__, exc))

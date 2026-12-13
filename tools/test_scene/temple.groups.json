@@ -1,0 +1,7 @@
+{
+  "Column LEDs": ["col_L1", "col_L2", "col_L3", "col_R3", "col_R2", "col_R1"],
+  "Statue": ["statue"],
+  "Back Windows": ["win_L", "win_R"],
+  "Ceiling Battens": ["batten_1", "batten_2", "batten_3", "batten_4"],
+  "Ambient": ["ambient"]
+}

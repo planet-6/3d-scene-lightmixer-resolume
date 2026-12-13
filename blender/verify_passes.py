@@ -1,160 +1,224 @@
 """
-Kontrola light passov in priprava za mesalnik.
+Kontrola renderja light passov in zapis scene.json (skupine za mesalnik).
 
-1. Prebere multilayer EXR in preveri aditivnost:
-   vsota surovih passov == surovi Combined (mora biti skoraj tocno),
-   vsota denoisanih passov ~= denoisan Combined (manjsa razlika zaradi denoisa).
-2. Za vsak pass izpise povprecje, maksimum in delez pikslov nad 1.0
-   (ti se v PNG odrezejo, v EXR ne).
-3. Preimenuje PNG passe (col_L10001.png -> col_L1.png).
-4. Zapise renders/passes/scene.json (skupine, fiksture, datoteke).
-5. Naredi pregledno mrezo vseh passov (contact_sheet.png) in testni relight
-   (relight_test.png): passi pomnozeni z barvami, sesteti linearno, tonemap.
+Pozene se z isto .blend, na kateri je tekel setup_passes.py, po renderju. EXR najde prek
+vozlisca LPM_EXR v kompozitorju (izhodna mapa iz setup_passes.py) in:
+  1. preveri, da je EXR v linearnem Rec.709 (to pricakuje plugin);
+  2. preveri aditivnost: vsota surovih passov mora biti enaka surovemu Combined
+     (mesalnik passe sesteva); nad 1 % se ustavi in scene.json ne zapise;
+  3. za vsak pass izpise povprecje, maksimum in delez pikslov nad 1.0;
+  4. zapise MAPA/scene.json: skupine (trakovi v Areni) s fiksturami (light groups) po vrsti.
 
-Zagon (Blender ima OpenImageIO in numpy):
-    blender -b --python blender/verify_passes.py
+Skupine: JSON datoteka {"ime skupine": ["light group", ...], ...}, najvec 8 skupin, vsaka
+light group natanko enkrat, vrstni red fikstur = vrstni red chasea. Privzeto <ime .blend>.groups.json
+poleg .blend. Ce datoteke ni in je light groups najvec 8, je vsaka svoja skupina.
+
+Zagon:
+    blender -b scena.blend --python blender/verify_passes.py [-- --frame N] [--groups DATOTEKA]
+--frame: renderirani frame (privzeto trenutni frame scene, kot pri F12).
 """
 
+import argparse
 import json
 import os
-import re
+import sys
 
+import bpy
 import numpy as np
 import OpenImageIO as oiio
 
-PROJECT_DIR = "/Users/gregor/Documents/world_lights_resolume"
-PASS_DIR = os.path.join(PROJECT_DIR, "renders", "passes")
-EXR_PATH = os.path.join(PASS_DIR, "exr", "lightpasses0001.exr")
-PNG_DIR = os.path.join(PASS_DIR, "png")
-
-# Skupine za mesalnik: ime skupine -> fiksture (light groups) po vrstnem redu chasea
-GROUPS = {
-    "Column LEDs": ["col_L1", "col_L2", "col_L3", "col_R3", "col_R2", "col_R1"],
-    "Statue": ["statue"],
-    "Back Windows": ["win_L", "win_R"],
-    "Ceiling Battens": ["batten_1", "batten_2", "batten_3", "batten_4"],
-    "Ambient": ["ambient"],
-}
+EXR_NODE = "LPM_EXR"             # vozlisce iz setup_passes.py
+EXR_FILE = "lightpasses_%04d.exr"
+MAX_GROUPS = 8                   # plugin pokaze najvec 8 trakov
+MAX_ADDITIVITY_ERR = 0.01
+BAND_PIXELS = 1 << 20            # plasti beremo v pasovih vrstic (~12 MB float32 na plast)
+LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 
-def read_layers(path):
-    """Vrne dict ime_plasti -> float32 RGB (H, W, 3)."""
-    inp = oiio.ImageInput.open(path)
-    if inp is None:
-        raise RuntimeError(oiio.geterror())
-    layers = {}
-    i = 0
-    while inp.seek_subimage(i, 0):
-        spec = inp.spec()
-        name = spec.get_string_attribute("name")
-        px = inp.read_image(i, 0, 0, 3, "float")   # prvi argument je subimage
-        layers[name] = np.asarray(px, dtype=np.float32).reshape(spec.height, spec.width, 3)
-        i += 1
-    inp.close()
-    return layers
+class LpmStop(RuntimeError):
+    """Napaka, ki jo skripta sporoci sama (sporocilo je ze jasno)."""
 
 
-def srgb_encode(lin):
-    lin = np.clip(lin, 0.0, 1.0)
-    return np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
+def stop(msg):
+    """Izpise napako in ustavi skripto; v ozadju z izhodno kodo 1."""
+    msg = "LPM verify: ustavljeno: " + msg
+    if bpy.app.background:
+        print(msg)
+        sys.exit(1)
+    raise LpmStop(msg)
 
 
-def write_png(path, rgb_display):
-    h, w, _ = rgb_display.shape
-    out = oiio.ImageOutput.create(path)
-    out.open(path, oiio.ImageSpec(w, h, 3, "uint16"))
-    out.write_image(np.ascontiguousarray(rgb_display, dtype=np.float32))
-    out.close()
+def parse_args():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser(prog="verify_passes.py")
+    ap.add_argument("--frame", type=int, help="renderirani frame (privzeto trenutni frame scene)")
+    ap.add_argument("--groups", help="JSON s skupinami (privzeto <ime .blend>.groups.json poleg .blend)")
+    return ap.parse_args(argv)
 
 
-def rel_err(a, b):
-    return float(np.mean(np.abs(a - b)) / max(float(np.mean(b)), 1e-9))
+def pass_dir():
+    """Izhodna mapa iz vozlisca LPM_EXR odprte scene."""
+    if not bpy.data.filepath:
+        stop("odpri .blend, na kateri je tekel setup_passes.py")
+    tree = bpy.context.scene.compositing_node_group
+    node = tree.nodes.get(EXR_NODE) if tree else None
+    if node is None:
+        stop("v kompozitorju ni vozlisca %s: najprej pozeni setup_passes.py" % EXR_NODE)
+    return bpy.path.abspath(node.directory)
+
+
+def load_groups(path, fixtures):
+    """Skupine iz JSON (ali ena skupina na light group). Vrne seznam (ime, [fiksture])."""
+    if not os.path.exists(path):
+        if len(fixtures) > MAX_GROUPS:
+            template = json.dumps({"Group 1": fixtures}, indent=2)
+            stop("%d light groups, plugin pa pokaze najvec %d skupin. Napisi %s, npr.:\n%s"
+                 % (len(fixtures), MAX_GROUPS, path, template))
+        print("LPM verify: ni datoteke s skupinami, vsaka light group je svoja skupina")
+        return [(f, [f]) for f in fixtures]
+    try:
+        with open(path) as fh:
+            data = json.load(fh)             # dict ohrani vrstni red iz datoteke
+    except ValueError as exc:
+        stop("%s ni veljaven JSON: %s" % (path, exc))
+    if not isinstance(data, dict) or not all(isinstance(v, list) for v in data.values()):
+        stop("%s: pricakujem {\"skupina\": [\"light group\", ...], ...}" % path)
+    groups = list(data.items())
+    listed = [f for _, fx in groups for f in fx]
+    problems = []
+    if len(groups) > MAX_GROUPS:
+        problems.append("%d skupin (najvec %d)" % (len(groups), MAX_GROUPS))
+    bad_names = [g for g, _ in groups if not g.strip() or not g.isascii() or "\n" in g]
+    if bad_names:
+        problems.append("imena skupin morajo biti ASCII in neprazna: %s" % bad_names)
+    if any(not fx for _, fx in groups):
+        problems.append("prazne skupine: %s" % [g for g, fx in groups if not fx])
+    dup = sorted({f for f in listed if listed.count(f) > 1})
+    if dup:
+        problems.append("v vec skupinah ali dvakrat: %s" % dup)
+    ungrouped = sorted(set(fixtures) - set(listed))
+    if ungrouped:
+        problems.append("light groups brez skupine (v Areni jih ne bi bilo): %s" % ungrouped)
+    unknown = sorted(set(listed) - set(fixtures))
+    if unknown:
+        problems.append("ni v EXR: %s" % unknown)
+    if problems:
+        stop("%s: %s" % (path, "; ".join(problems)))
+    return groups
 
 
 def main():
-    L = read_layers(EXR_PATH)
-    fixtures = [n for n in L if not n.startswith("raw_") and n != "combined"]
-    # Fiksture brez skupine bi tiho izpadle iz scene.json in paketa (luc v Areni ne bi obstajala)
-    grouped = [f for fx in GROUPS.values() for f in fx]
-    ungrouped = sorted(set(fixtures) - set(grouped))
-    missing = sorted(set(grouped) - set(fixtures))
-    if ungrouped or missing:
-        raise RuntimeError("GROUPS se ne ujema z EXR: brez skupine %s, manjka v EXR %s" % (ungrouped, missing))
+    args = parse_args()
+    scene = bpy.context.scene
+    out_dir = pass_dir()
+    frame = scene.frame_current if args.frame is None else args.frame
+    exr_path = os.path.join(out_dir, EXR_FILE % frame)
+    if not os.path.exists(exr_path):
+        found = sorted(f for f in os.listdir(out_dir) if f.startswith("lightpasses_")) if os.path.isdir(out_dir) else []
+        stop("ni %s (renderiraj frame %d ali podaj --frame N); v mapi: %s" % (exr_path, frame, found or "nic"))
+    # Star scene.json bi po neuspeli kontroli export_pack.py tiho uporabil s stalimi skupinami
+    scene_path = os.path.join(out_dir, "scene.json")
+    if os.path.exists(scene_path):
+        os.remove(scene_path)
+    stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    groups_path = args.groups or os.path.join(os.path.dirname(bpy.data.filepath), stem + ".groups.json")
+    if args.groups and not os.path.exists(args.groups):
+        stop("ni datoteke s skupinami %s" % args.groups)
 
-    raw_sum = sum(L["raw_" + f] for f in fixtures)
-    den_sum = sum(L[f] for f in fixtures)
+    inp = oiio.ImageInput.open(exr_path)
+    if inp is None:
+        stop(oiio.geterror())
+    index = {}
+    i = 0
+    while inp.seek_subimage(i, 0):
+        index[inp.spec().get_string_attribute("name")] = i
+        i += 1
+    spec = inp.spec(0, 0)
+    cs = spec.get_string_attribute("oiio:ColorSpace") or spec.get_string_attribute("colorInteropID")
+    if not cs.startswith("lin_rec709"):
+        stop("EXR je v barvnem prostoru '%s', plugin pricakuje linearni Rec.709 (lin_rec709): "
+             "pozeni setup_passes.py znova in renderiraj" % (cs or "neoznacen"))
+    fixtures = [n for n in index if not n.startswith("raw_") and n != "combined"]
+    missing = [n for n in ["raw_combined"] + ["raw_" + f for f in fixtures] if n not in index]
+    if not fixtures or missing:
+        stop("EXR nima pricakovanih plasti (light groups %s, manjka %s): pozeni setup_passes.py in renderiraj znova"
+             % (fixtures, missing))
+    groups = load_groups(groups_path, fixtures)
+
+    w, h, y_org = spec.width, spec.height, spec.y
+    for n, idx in index.items():
+        inp.seek_subimage(idx, 0)
+        if (inp.spec().width, inp.spec().height) != (w, h):
+            stop("plast %s ima drugo resolucijo kot ostale" % n)
+
+    def band(name, y0, y1):
+        idx = index[name]
+        inp.seek_subimage(idx, 0)
+        px = inp.read_scanlines(idx, 0, y_org + y0, y_org + y1, 0, 0, 3, "float")
+        return np.asarray(px, dtype=np.float32).reshape(y1 - y0, w, 3)
+
+    # Po pasovih vrstic: pomnilnik ostane majhen tudi pri 8K (nekaj pasov hkrati, ne celih plasti)
+    rows = max(1, BAND_PIXELS // w)
+    lum_sum = dict.fromkeys(fixtures, 0.0)
+    lum_max = dict.fromkeys(fixtures, 0.0)
+    over_1 = dict.fromkeys(fixtures, 0)
+    raw_diff = raw_ref = den_diff = den_ref = 0.0
+    comb_max = 0.0
+    for y0 in range(0, h, rows):
+        y1 = min(h, y0 + rows)
+        raw_sum = den_sum = 0.0
+        for f in fixtures:
+            raw_sum = raw_sum + band("raw_" + f, y0, y1)
+            den = band(f, y0, y1)
+            den_sum = den_sum + den
+            lum = den @ LUMA
+            lum_sum[f] += float(lum.sum(dtype=np.float64))
+            lum_max[f] = max(lum_max[f], float(lum.max()))
+            over_1[f] += int((lum > 1.0).sum())
+        comb = band("raw_combined", y0, y1)
+        raw_diff += float(np.abs(raw_sum - comb).sum(dtype=np.float64))
+        raw_ref += float(comb.sum(dtype=np.float64))
+        comb_max = max(comb_max, float(comb.max()))
+        if "combined" in index:
+            comb = band("combined", y0, y1)
+            den_diff += float(np.abs(den_sum - comb).sum(dtype=np.float64))
+            den_ref += float(comb.sum(dtype=np.float64))
+    inp.close()
+
+    npx = w * h
+    stats = {f: {"mean": round(lum_sum[f] / npx, 5), "max": round(lum_max[f], 3),
+                 "pct_over_1": round(100.0 * over_1[f] / npx, 3)} for f in fixtures}
     report = {
         "fixtures": len(fixtures),
-        "raw_sum_vs_raw_combined_rel_err": rel_err(raw_sum, L["raw_combined"]),
-        "raw_sum_vs_raw_combined_max_abs": float(np.max(np.abs(raw_sum - L["raw_combined"]))),
-        "den_sum_vs_den_combined_rel_err": rel_err(den_sum, L["combined"]),
-        "passes": {},
+        "raw_sum_vs_raw_combined_rel_err": round(raw_diff / max(raw_ref, 1e-9), 6),
+        "den_sum_vs_den_combined_rel_err": round(den_diff / max(den_ref, 1e-9), 6) if "combined" in index else None,
     }
+
+    print("VERIFY", json.dumps(report))
     for f in fixtures:
-        p = L[f]
-        lum = p @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
-        report["passes"][f] = {
-            "mean": round(float(lum.mean()), 5),
-            "max": round(float(lum.max()), 3),
-            "pct_over_1": round(100.0 * float((lum > 1.0).mean()), 3),
-        }
+        print("PASS", f, stats[f])
+    if comb_max <= 0.0:
+        stop("surovi Combined je crn: ce si spremenil Render > Denoise, pozeni setup_passes.py znova")
+    if report["raw_sum_vs_raw_combined_rel_err"] > MAX_ADDITIVITY_ERR:
+        stop("vsota passov se od Combined razlikuje za %.2f %% (meja %d %%): del svetlobe ni v nobeni light group "
+             "(svetlec objekt, svet) ali je vklopljen Clamping"
+             % (100 * report["raw_sum_vs_raw_combined_rel_err"], 100 * MAX_ADDITIVITY_ERR))
 
-    # Preimenovanje PNG (Blender doda stevilko frame-a brez locila)
-    renamed = []
-    for fn in sorted(os.listdir(PNG_DIR)):
-        m = re.fullmatch(r"(.+?)(\d{4})\.png", fn)
-        if m:
-            dst = m.group(1) + ".png"
-            os.replace(os.path.join(PNG_DIR, fn), os.path.join(PNG_DIR, dst))
-            renamed.append(dst)
-
-    h, w, _ = L["combined"].shape
-    scene = {
-        "name": "temple_test",
+    scene_json = {
+        "name": stem,
         "resolution": [w, h],
-        "color": "PNG: sRGB (Blender Standard view), 16-bit. EXR: scene-linear Rec.709, half float.",
-        "exr": os.path.relpath(EXR_PATH, PASS_DIR),
-        "groups": [
-            {"name": g, "fixtures": [{"id": f, "png": "png/%s.png" % f, "gain": 1.0} for f in fx]}
-            for g, fx in GROUPS.items()
-        ],
+        "color": "EXR: scene-linear Rec.709, half float",
+        "exr": os.path.basename(exr_path),
+        "groups": [{"name": g, "fixtures": [{"id": f} for f in fx]} for g, fx in groups],
     }
-    with open(os.path.join(PASS_DIR, "scene.json"), "w") as fh:
-        json.dump(scene, fh, indent=2)
-
-    # Pregledna mreza vseh passov (4 x 4, vsak pass v pomanjsavi)
-    order = [f for fx in GROUPS.values() for f in fx] + ["combined"]
-    tw, th, cols = w // 4, h // 4, 4
-    rows = (len(order) + cols - 1) // cols
-    sheet = np.zeros((rows * th, cols * tw, 3), dtype=np.float32)
-    for k, f in enumerate(order):
-        small = L[f][::4, ::4][:th, :tw]
-        r, c = divmod(k, cols)
-        sheet[r * th:(r + 1) * th, c * tw:(c + 1) * tw] = srgb_encode(small)
-    write_png(os.path.join(PASS_DIR, "contact_sheet.png"), sheet)
-
-    # Testni relight: rdeci stebri, modra okna, kip jantarno, letve izklopljene, malo ambienta
-    look = {
-        "col_L1": (1.0, 0.05, 0.02), "col_L2": (1.0, 0.05, 0.02), "col_L3": (1.0, 0.05, 0.02),
-        "col_R1": (1.0, 0.05, 0.02), "col_R2": (1.0, 0.05, 0.02), "col_R3": (1.0, 0.05, 0.02),
-        "statue": (1.0, 0.45, 0.1), "win_L": (0.1, 0.3, 1.0), "win_R": (0.1, 0.3, 1.0),
-        "batten_1": (0, 0, 0), "batten_2": (0, 0, 0), "batten_3": (0, 0, 0), "batten_4": (0, 0, 0),
-        "ambient": (0.3, 0.3, 0.4),
-    }
-    lin = sum(L[f] * np.array(c, dtype=np.float32) for f, c in look.items())
-    mapped = lin / (1.0 + lin)                 # Reinhard, da se svetli deli ne odrezejo trdo
-    write_png(os.path.join(PASS_DIR, "relight_test.png"), srgb_encode(mapped))
-
-    with open(os.path.join(PASS_DIR, "verify_report.json"), "w") as fh:
-        json.dump(report, fh, indent=2)
-    # Surovi passi morajo biti aditivni (mesalnik sesteva passe); sicer opozorilo, ne tiha stevilka
-    if report["raw_sum_vs_raw_combined_rel_err"] > 0.01:
-        print("WARN additivity: vsota surovih passov se razlikuje od Combined za %.2f %%"
-              % (100 * report["raw_sum_vs_raw_combined_rel_err"]))
-    print("VERIFY", json.dumps({k: v for k, v in report.items() if k != "passes"}))
-    for f, s in report["passes"].items():
-        print("PASS", f, s)
-    print("RENAMED", len(renamed))
+    with open(scene_path, "w") as fh:
+        json.dump(scene_json, fh, indent=2)
+    print("LPM verify: %d skupin, %d light groups, %dx%d -> %s" % (len(groups), len(fixtures), w, h, scene_path))
 
 
-main()
+try:
+    main()
+except LpmStop:
+    raise
+except Exception as exc:                     # nepricakovana napaka: jasno sporocilo in koda 1
+    stop("%s: %s" % (type(exc).__name__, exc))
