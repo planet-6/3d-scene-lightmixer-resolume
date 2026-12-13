@@ -76,6 +76,13 @@ os.truncate(dst, os.path.getsize(src))
 PY
 "$H" scenarios "$REL" "$PACK" "$TMP/bad.lpack" 2>/dev/null | record scenarios || fail "no result for scenarios"
 echo "== lifecycle"; "$H" lifecycle "$REL" "$PACK" 6 2>/dev/null | record lifecycle || fail "no result for lifecycle"
+# Dvoprehodno mesanje (720p paket v 4K kompoziciji): razlika do enoprehodnega, prag, stanje hosta
+# (blend, scissor, maska barv), viewport z zamikom, Scene Fade (isti paket prek trde povezave, brez
+# dodatnega prostora na disku), deljenje vmesne teksture med instancami, sprostitev. Se enkrat z debug
+# bundlom (FFGL_DEBUG preveri GL stanje po vsakem klicu), brez testov stanja hosta: blend sprozi assert SDK.
+ln "$PACK" "$TMP/fadeB.lpack" || fail "cannot link fadeB.lpack"
+echo "== twopass"; "$H" twopass "$REL" "$PACK" "$TMP/fadeB.lpack" 2>/dev/null | record twopass || fail "no result for twopass"
+"$H" twopass "$DBG" "$PACK" "$TMP/fadeB.lpack" nohoststate 2>/dev/null | record twopass_debug || fail "no result for twopass_debug"
 echo "== bench"
 "$H" bench "$REL" "$PACK" 1280 720 600 1 3 0 2>/dev/null | record bench_720p_dynamic || fail "no result for bench_720p_dynamic"
 "$H" bench "$REL" "$PACK" 1280 720 600 1 0 2 2>/dev/null | record bench_720p_static || fail "no result for bench_720p_static"

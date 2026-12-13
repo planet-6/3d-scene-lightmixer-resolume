@@ -79,7 +79,7 @@ The order matters: `verify_passes.py` writes the `scene.json` that `export_pack.
 - The header lists the size, one `layer <name>` per pass (in `GROUPS` order, so the passes of a group are consecutive), and one `group <first> <count> <name>` per group. Format details in the next section and in `export_pack.py`.
 - Each pass is one Cycles light group at the render resolution. The plugin stretches it to the clip size with linear filtering, so render at the composition resolution for 1:1 pixels.
 - Limits checked when loading: at most 64 passes, width and height at most 8192, at most 3 GiB of passes. Groups beyond 8 are ignored (logged).
-- Memory: VRAM = passes x width x height x 4 bytes. 14 passes are 49 MB at 720p, ~111 MB at 1080p and ~443 MB at 4K. While switching scenes both are in VRAM. The file is the same size plus 4 KB. RAM during loading: two passes up to 1080p, above that four bands of at most 8 MB; nothing after.
+- Memory: VRAM = passes x width x height x 4 bytes. 14 passes are 49 MB at 720p, ~111 MB at 1080p and ~443 MB at 4K. In a composition with more than 4x the pixels of the pack, two-pass mixing adds 16 bytes per pack pixel while it is in use (14 MB at 720p, see "Performance design"). While switching scenes both are in VRAM. The file is the same size plus 4 KB. RAM during loading: two passes up to 1080p, above that four bands of at most 8 MB; nothing after.
 
 ### Loading it in Arena
 
@@ -216,8 +216,17 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - No mmap: a disk error or a file that shrinks during loading (unplugged drive, dropped network share) becomes a load error ("read error", the current scene stays) instead of a SIGBUS that would kill Arena.
   - The header is bounds-checked in 64 bits (`data_offset` must lie inside the file), so a damaged pack cannot cause an out-of-bounds read.
 - The output cache checks its framebuffer once per size; if allocation fails (e.g. low VRAM at a large output) the plugin draws every frame instead.
+- Two-pass mixing for packs much smaller than the composition (13. 12. 2026):
+  - One pass reads every lit pass in every output pixel. When the composition has more than 4x the pixels of the pack and `lit passes x (comp pixels - pack pixels) >= 44 x pack pixels`, the plugin first sums the lit passes at pack resolution (`texelFetch`, one fragment per texel) into an RGBA32F texture, then upscales that sum once with the same linear filter and coordinates and applies tonemap, sRGB and dither as before. A 720p pack in a 4K comp uses it from 6 lit passes on; 720p in 1080p or 1440p and 1080p in 4K never use it.
+  - Threshold from alternating A/B blocks (one pass vs two passes in the same build): the gain is ~0.0084 ms per lit pass and million pixels of difference, the extra pass costs ~0.23 ms with a 720p pack and ~0.63 ms with a 1080p pack, so the break-even is ~36; 44 leaves margin for measurement noise. At 4x or less there was no gain.
+  - Gain against v4.1 (HEAD 997123f, 8 alternating rounds, harness dynamic look): 720p pack in a 4K comp 1.78 to 0.90 ms per frame with 1 instance, 3.58 to 1.83 ms with 2 instances.
+  - Image: linear filtering is linear, so only rounding differs. 8-bit output against v4.1, 30 frames (FX, colour FX, still look): 0.41 % of the pixels differ by 1 step, max 1, mean 0.0014 steps. An RGBA16F texture would be 0.1-0.3 ms faster but changes 1.6 % of the pixels, so RGBA32F is used. Below the threshold the image is bit-identical to v4.1.
+  - Memory: 16 bytes per pack pixel (14 MB for 720p, 32 MB for 1080p), allocated at the first two-pass draw and freed as soon as the scene or the comp size no longer qualifies, or after 2 s without a two-pass draw (still look, few lit passes) while the clip keeps rendering. The check runs only when the clip renders: a clip that stops rendering (not triggered, layer bypassed) keeps its reference until it renders again or is deleted, so a shared texture stays while any such clip holds it. Instances in the same GL context share one texture (pass 1 rewrites it and pass 2 reads it right away; only within one context are GL commands ordered, and FBOs are per context).
+  - Not used during a Scene Fade between packs of different size, or when the host's GL state would change pass 1 (blend, logic op, scissor on, or a colour mask): then one pass as before. These are read with five GL state queries (draw FBO and viewport for the return of pass 2, colour mask, blend, scissor, logic op), only on frames where two-pass would otherwise run; all other frames make the same GL calls as v4.1. No `glGetError`, and the size of the host's attachment is not needed.
+  - A `glClear` before the output pass (to skip loading the old target contents on the tile GPU) was tried and removed: no measurable gain on the M3 Pro at 1080p or 4K (within +-0.01 ms, also in a standalone full-screen test), for ~2-5 us of CPU per frame in state queries.
 - Hot code between `// PERF-HOT-BEGIN` and `// PERF-HOT-END` has no allocation, GL queries, logging, I/O or locks.
   - `tools/perf_lint.py` enforces this.
+  - The only GL state queries outside loading are in `HostStateAllowsTwoPass` (above), outside the hot sections.
 
 ## Testing
 
@@ -229,6 +238,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - image accuracy against the EXR reference (direct path, cached path, and a colour + dimmer test);
   - a GL-state check with the FFGL_DEBUG bundle;
   - leak tests (reload and lifecycle);
+  - two-pass mixing (`twopass`): off at comp = pack size; on with a 720p pack in a 4K comp (direct and cached, within 1 step of 8 bits of one pass), with an offset, smaller host viewport (pixels outside stay) and during a Scene Fade; shared by 2 instances; off when the host enables blend, scissor or a colour mask (image = one pass) and with a single lit pass; its texture is freed after 2 s without use and with the instances. It runs again with the Debug bundle (GL state validated after every call) without the host-state cases, which trip the SDK's asserts;
   - benchmarks at 720p and 1080p, and with 2 instances.
 - Every test of the main path also checks that it really ran: no `ProcessOpenGL` failed, the plugin logged no fallback (cache allocation, shader, load, groups, clock free-run), the render run's clock followed the host phase, and each benchmark's output is not black and changes in every frame (dynamic) or in none (static), so a timing cannot be a cached copy or an empty frame.
 - Limits are in `tools/perf_budget.json`. The report is written to `.perf/report.json`.
@@ -241,6 +251,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
     - `fx_cpu_us_64_fixtures` is the plugin logic for 64 fixtures without GL. It is deterministic, about 4-5 µs.
     - `thread_cpu_ms_p50` is the thread CPU time per frame (plugin + Apple GL driver, about 0.06 ms), measured in a paced loop so that driver back-pressure does not count.
 - `ffgl/harness/lpm_harness.mm` is a headless FFGL host (CGL, OpenGL 4.1 Core) that loads the bundle through `plugMain`, as Arena does.
+  - `lpm_harness twopass <bundle> <lpack> [lpackB|-] [nohoststate]` (lpackB: the same pack under another path, for the Scene Fade case) checks two-pass mixing through the test hooks `LpmTestSetTwoPass` (auto / never / always) and `LpmTestTwoPassCounters` (two-pass draws, bytes of two-pass textures).
   - `lpm_harness loadbench <bundle> <packA> <packB> [W H dynamic fps]` paces frames at 60 fps (like Arena) or the given fps, finishes every frame with `glFinish` and reports the longest frame of the first load and of a scene switch, plus the memory footprint. `bench` also reports `load_fp_peak_mb`.
   - Large test packs: `tools/upscale_pack.py` scales a pack up (e.g. `temple.lpack` to a synthetic 3840x2160 `temple_4k.lpack`, bilinear plus slight grain) with Blender's Python, which has numpy.
 - Claude Code hooks (`.claude/settings.json`):

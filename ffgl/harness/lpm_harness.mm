@@ -15,6 +15,10 @@
 //        scenario 0: animirani efekti v vseh skupinah (najslabsi primer), 1: samo ena skupina,
 //        2: staticen look (vse prizgano, nic se ne spreminja)
 //        meri GPU in CPU cas na frame, nalaganje, ponovno nalaganje in pomnilnik
+//   lpm_harness twopass <bundle> <lpack> [lpackB|-] [nohoststate]
+//        dvoprehodno mesanje (720p paket v 4K kompoziciji): razlika do enoprehodnega, prag, stanje hosta
+//        (blend, scissor, maska; brez z nohoststate), viewport z zamikom, Scene Fade (lpackB = ista vsebina
+//        na drugi poti), deljenje med instancami, sprostitev
 //   lpm_harness loadbench <bundle> <lpackA> <lpackB> [W H dynamic fps]
 //        nalaganje in menjava scene pri danem fps (privzeto 60, kot Arena): najdaljsi frame (CPU + GPU, z glFinish)
 //        med prvim nalaganjem scene A, med menjavo na B (do konca pretapljanja) in poraba pomnilnika
@@ -68,7 +72,8 @@ static const char* const kFallbackMarkers[] = { "Planet6 LightPassMixer shader e
 												"Planet6 LightPassMixer: InitGL failed", "Planet6 LightPassMixer: output cache allocation failed",
 												"Planet6 LightPassMixer: cannot load ", "Planet6 LightPassMixer: scene has more than 8 groups",
 												" are in no usable group and stay dark", " has no light groups, nothing can be lit",
-												"Planet6 LightPassMixer: clock: ", " made no progress for 10 s" };
+												"Planet6 LightPassMixer: clock: ", " made no progress for 10 s",
+												"Planet6 LightPassMixer: two-pass buffer allocation failed" };
 static bool IsFallbackLog( const std::string& l )
 {
 	for( const char* m : kFallbackMarkers )
@@ -1707,6 +1712,261 @@ static int Scenarios( const char* bundle, const char* lpack, const char* badLpac
 	return 0;
 }
 
+// ---------------------------------------------------------------- dvoprehodno mesanje
+// 1. Ne tece, ko je kompozicija velika kot paket (720p v 720p).
+// 2. 720p paket v 4K kompoziciji (14 prizganih passov): tece pri neposrednem izrisu in predpomnilniku,
+//    razlika do enoprehodnega je pod 1 LSB 8-bitnega izhoda, vmesna tekstura je ena (RGBA32F) za dve instanci.
+// 3. Ne tece, ko stanje hosta spremeni 1. prehod (blend, scissor, maska barv): slika je enoprehodna.
+//    Preskoci se z "nohoststate": debug bundle (FFGL_DEBUG) ob takem stanju hosta sprozi assert SDK.
+// 4. Viewport hosta z zamikom in manjsi od viewporta FFGL: tece, 2. prehod gre v isti viewport kot enoprehodni
+//    izris (zunaj ostane vsebina cilja).
+// 5. Scene Fade (stara scena se pristeje v 1. prehodu): tece, slika enaka enoprehodni.
+// 6. Ne tece z enim samim prizganim passom; po 2 s brez rabe in z instancami gre tekstura iz VRAM.
+static void FillTarget( Target& t, float r, float g, float b )
+{
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glViewport( 0, 0, t.w, t.h );
+	glClearColor( r, g, b, 1.0f );
+	glClear( GL_COLOR_BUFFER_BIT );
+	glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+}
+
+// Frame z viewportom hosta (x, y, w, h), ki ni ves cilj
+static void FrameViewport( Plugin& pl, Target& t, int x, int y, int w, int h )
+{
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glViewport( x, y, w, h );
+	SetBeatinfoStruct bi;
+	bi.bpm      = 128.0f;
+	double bars = g_simTime * 128.0 / 60.0 / 4.0;
+	bi.barPhase = (float)( bars - std::floor( bars ) );
+	Call( FF_SET_BEATINFO, P( &bi ), pl.inst );
+	ProcessOpenGLStruct pgl = { 0, nullptr, t.fbo };
+	if( Call( FF_PROCESS_OPENGL, P( &pgl ), pl.inst ).UIntValue != FF_SUCCESS )
+		++g_processFails;
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	g_simTime += 1.0 / 60.0;
+}
+
+// lpackB: ista vsebina na drugi poti (npr. trda povezava), da Scene Fade res zamenja sceno
+static int TwoPass( const char* bundle, const char* lpack, const char* lpackB, bool hostState )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	auto setMode  = (void ( * )( int ))dlsym( g_bundle, "LpmTestSetTwoPass" );
+	auto counters = (void ( * )( long long*, long long* ))dlsym( g_bundle, "LpmTestTwoPassCounters" );
+	if( !setMode || !counters )
+	{
+		fprintf( stderr, "twopass: test hooks missing\n" );
+		return 2;
+	}
+	long long twoPass = 0, mixBytes = 0;
+	auto snap  = [ & ]() { counters( &twoPass, &mixBytes ); };
+	int fails  = 0;
+	auto expect = [ & ]( bool ok, const char* what ) {
+		if( !ok )
+		{
+			++fails;
+			fprintf( stderr, "twopass FAIL: %s\n", what );
+		}
+	};
+	const long long mixOne = (long long)1280 * 720 * 16;// ena vmesna tekstura RGBA32F za 720p paket
+	int f;
+	double m, tot;
+
+	// ---- 1. kompozicija = paket: enoprehodno
+	{
+		Plugin pl;
+		Target t;
+		if( !InitPlugin( pl, 1280, 720 ) )
+			return 2;
+		t.Create( 1280, 720 );
+		if( !LoadScene( pl, t, lpack, f, m, tot ) )
+			return 2;
+		snap();
+		const long long tp0 = twoPass;
+		for( int i = 0; i < 6; ++i )
+		{
+			pl.SetF( "Master", i < 4 ? 50.0f + i : 60.0f );// 4 neposredni izrisi, nato miren look
+			Frame( pl, t, 128.0f );
+		}
+		snap();
+		expect( twoPass == tp0 && mixBytes == 0, "taken although the comp is the pack size" );
+		Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	}
+
+	// ---- 2. 720p paket v 4K kompoziciji, dve instanci
+	const int BW = 3840, BH = 2160;
+	Plugin q, q2;
+	Target tq;
+	if( !InitPlugin( q, BW, BH ) || !InitPlugin( q2, BW, BH ) )
+		return 2;
+	tq.Create( BW, BH );
+	setMode( 0 );// enoprehodno (referenca), tudi med nalaganjem
+	if( !LoadScene( q, tq, lpack, f, m, tot ) || !LoadScene( q2, tq, lpack, f, m, tot ) )
+		return 2;
+	auto drawQ = [ & ]( Plugin& p, float master ) {
+		p.SetF( "Master", master );
+		Frame( p, tq, 128.0f );
+	};
+	drawQ( q, 60.0f );
+	drawQ( q, 50.0f );
+	const std::vector< float > single = ReadRGB( tq );
+	drawQ( q, 50.0f );// prvi miren frame: predpomnilnik (RGB10_A2), referenca za predpomnjeno dvoprehodno sliko
+	const std::vector< float > singleCache = ReadRGB( tq );
+	snap();
+	expect( mixBytes == 0, "buffer allocated while the path is off" );
+	setMode( -1 );
+	drawQ( q, 60.0f );
+	snap();
+	const long long tq0 = twoPass;
+	drawQ( q, 50.0f );
+	const std::vector< float > two = ReadRGB( tq );
+	drawQ( q, 50.0f );// prvi miren frame: predpomnilnik se zmesa dvoprehodno
+	const std::vector< float > twoCache = ReadRGB( tq );
+	snap();
+	double twoDiff = std::max( MaxDiff( two, single ), MaxDiff( twoCache, singleCache ) );
+	expect( twoPass - tq0 == 2, "not taken at 4K with a 720p pack (direct and cache)" );
+	expect( twoDiff <= 1.0 / 255.0, "differs from one pass by more than 1 LSB of 8 bits" );
+	expect( mixBytes == mixOne, "buffer size is not one RGBA32F pack" );
+	drawQ( q2, 60.0f );
+	snap();
+	expect( mixBytes == mixOne, "second instance in the same context did not share the buffer" );
+
+	// ---- 3. stanje hosta, ki bi spremenilo 1. prehod: enoprehodno
+	double blendErr = 0.0;
+	if( hostState )
+	{
+		// blend: slika = enoprehodni izris + siva vsebina cilja
+		drawQ( q, 70.0f );
+		snap();
+		long long tq1 = twoPass;
+		FillTarget( tq, 0.25f, 0.25f, 0.25f );
+		glEnable( GL_BLEND );
+		glBlendFunc( GL_ONE, GL_ONE );
+		drawQ( q, 50.0f );
+		glDisable( GL_BLEND );
+		glBlendFunc( GL_ONE, GL_ZERO );
+		const std::vector< float > blended = ReadRGB( tq );
+		snap();
+		for( size_t i = 0; i < blended.size(); ++i )
+			blendErr = std::max( blendErr, (double)std::fabs( blended[ i ] - ( single[ i ] + 0.25f ) ) );
+		expect( twoPass == tq1, "taken with blend enabled by the host" );
+		expect( blendErr < 2e-3, "blended frame differs from one pass + target contents" );
+		// scissor (box cez ves cilj) in maska barv (alfa izklopljena): slika RGB enaka enoprehodni
+		for( int k = 0; k < 2; ++k )
+		{
+			drawQ( q, 70.0f );
+			snap();
+			tq1 = twoPass;
+			if( k == 0 )
+			{
+				glEnable( GL_SCISSOR_TEST );
+				glScissor( 0, 0, BW, BH );
+			}
+			else
+				glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE );
+			drawQ( q, 50.0f );
+			glDisable( GL_SCISSOR_TEST );
+			glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+			const std::vector< float > px = ReadRGB( tq );
+			snap();
+			expect( twoPass == tq1, k == 0 ? "taken with the host scissor test enabled" : "taken with a host colour mask" );
+			expect( MaxDiff( px, single ) == 0.0, k == 0 ? "scissor frame differs from one pass" : "colour-mask frame differs from one pass" );
+		}
+	}
+
+	// ---- 4. viewport hosta z zamikom in manjsi: dvoprehodno v isti viewport, zunaj ostane magenta
+	{
+		const int vx = 160, vy = 90, vw = BW - 640, vh = BH - 360;
+		auto drawVp = [ & ]( float master ) {
+			FillTarget( tq, 1, 0, 1 );
+			q.SetF( "Master", master );
+			FrameViewport( q, tq, vx, vy, vw, vh );
+			return ReadRGB( tq );
+		};
+		setMode( 0 );
+		drawVp( 70.0f );
+		const std::vector< float > ref = drawVp( 50.0f );
+		setMode( -1 );
+		drawVp( 70.0f );
+		snap();
+		const long long tq3 = twoPass;
+		const std::vector< float > px = drawVp( 50.0f );
+		snap();
+		int outsideBad = 0;
+		for( int y = 0; y < BH; ++y )
+			for( int x = 0; x < BW; ++x )
+				if( x < vx || x >= vx + vw || y < vy || y >= vy + vh )
+				{
+					const float* c = &px[ ( (size_t)y * BW + x ) * 3 ];
+					outsideBad += ( c[ 0 ] != 1.0f || c[ 1 ] != 0.0f || c[ 2 ] != 1.0f ) ? 1 : 0;
+				}
+		expect( twoPass - tq3 == 1, "not taken with an offset, smaller host viewport" );
+		expect( outsideBad == 0, "offset viewport: pixels outside the host viewport changed" );
+		twoDiff = std::max( twoDiff, MaxDiff( px, ref ) );
+		expect( MaxDiff( px, ref ) <= 1.0 / 255.0, "offset viewport: differs from one pass by more than 1 LSB" );
+	}
+
+	// ---- 5. Scene Fade 10 s na isto vsebino z druge poti: stara scena v 1. prehodu, slika = enoprehodna
+	if( lpackB )
+	{
+		q.SetF( "Scene Fade", 10.0f );
+		g_ready = false;
+		q.SetText( "Scene", lpackB );
+		for( int i = 0; i < 2000 && !g_ready; ++i )
+		{
+			drawQ( q, 50.0f + ( i & 1 ) );
+			usleep( 1000 );
+		}
+		expect( g_ready, "scene fade: second scene did not load" );
+		// zaporedna frame-a (pretapljanje napreduje za ~1 ms od 10 s): dvoprehodno, nato enoprehodno
+		snap();
+		const long long tq4 = twoPass;
+		drawQ( q, 50.0f );
+		const std::vector< float > fadeTwo = ReadRGB( tq );
+		snap();
+		setMode( 0 );
+		drawQ( q, 51.0f );
+		drawQ( q, 50.0f );
+		const std::vector< float > fadeOne = ReadRGB( tq );
+		setMode( -1 );
+		expect( twoPass - tq4 == 1, "not taken during a Scene Fade between packs of the same size" );
+		twoDiff = std::max( twoDiff, MaxDiff( fadeTwo, fadeOne ) );
+		expect( MaxDiff( fadeTwo, fadeOne ) <= 1.0 / 255.0, "scene fade: differs from one pass by more than 1 LSB" );
+		q.SetF( "Scene Fade", 0.0f );
+	}
+
+	// ---- 6. premalo prizganih passov (samo kip): enoprehodno; po 2 s brez rabe gre tekstura iz VRAM
+	snap();
+	const long long tq2 = twoPass;
+	for( int g = 0; g < 8; ++g )
+		q.SetF( "G" + std::to_string( g + 1 ) + " Dimmer", g == 1 ? 100.0f : 0.0f );
+	drawQ( q, 40.0f );
+	drawQ( q, 30.0f );
+	snap();
+	expect( twoPass == tq2, "taken with a single lit pass" );
+	// druga instanca: miren look (prvi miren frame se zmesa dvoprehodno, nato samo kopija predpomnilnika)
+	drawQ( q2, 60.0f );
+	drawQ( q2, 60.0f );
+	usleep( 2200000 );
+	drawQ( q, 20.0f );
+	drawQ( q2, 60.0f );
+	snap();
+	expect( mixBytes == 0, "buffer not freed after 2 s without use" );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), q.inst );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), q2.inst );
+	snap();
+	expect( mixBytes == 0, "buffer left after the instances were deleted" );
+	setMode( -1 );
+
+	printf( "{\"mode\": \"twopass\", \"twopass_fails\": %d, \"twopass_max_diff\": %.6f, \"blend_err\": %.6f, "
+			"\"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u}\n",
+			fails, twoDiff, blendErr, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError() );
+	return 0;
+}
+
 int main( int argc, char** argv )
 {
 	@autoreleasepool
@@ -1728,6 +1988,12 @@ int main( int argc, char** argv )
 		{
 			int w = argc > 6 ? atoi( argv[ 5 ] ) : 1280, h = argc > 6 ? atoi( argv[ 6 ] ) : 720;
 			return LoadBench( argv[ 2 ], argv[ 3 ], argv[ 4 ], w, h, argc > 7 ? atoi( argv[ 7 ] ) : 0, argc > 8 ? std::max( 1, atoi( argv[ 8 ] ) ) : 60 );
+		}
+		if( argc >= 4 && !strcmp( argv[ 1 ], "twopass" ) )
+		{
+			// twopass <bundle> <lpack> [lpackB|-] [nohoststate]
+			const char* packB = argc > 4 && strcmp( argv[ 4 ], "-" ) ? argv[ 4 ] : nullptr;
+			return TwoPass( argv[ 2 ], argv[ 3 ], packB, !( argc > 5 && !strcmp( argv[ 5 ], "nohoststate" ) ) );
 		}
 		if( argc >= 4 && !strcmp( argv[ 1 ], "lifecycle" ) )
 			return Lifecycle( argv[ 2 ], argv[ 3 ], argc > 4 ? atoi( argv[ 4 ] ) : 5 );

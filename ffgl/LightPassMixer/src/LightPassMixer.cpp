@@ -3,10 +3,14 @@
 #include "BeatClock.h"
 #include "Effects.h"
 
+#include <OpenGL/OpenGL.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 using namespace lpm;
 
@@ -41,7 +45,9 @@ void main()
 // uLights[i] = (gain r, gain g, gain b, indeks sloja); zanka gre samo cez prizgane passe.
 // Med pretapljanjem scen (Scene Fade) se pristeje se stara scena (uPrev) z utezjo, ze vsebovano v
 // uPrevLights: mesanje v linearni svetlobi, kot bi luci obeh scen svetile hkrati. Sicer je uPrevCount 0.
-static const char* kFragmentShader = R"GLSL(#version 410 core
+// Shader je sestavljen iz treh delov (glShaderSource z vec nizi = njihovo zaporedje); besedilo je enako
+// kot en sam niz, deli so loceni samo zato, da 2. prehod dvoprehodnega mesanja uporabi iste funkcije izhoda.
+static const char* kMixDecl = R"GLSL(#version 410 core
 uniform sampler2DArray uPasses;
 uniform sampler2DArray uPrev;
 uniform vec4 uLights[ 64 ];
@@ -53,7 +59,10 @@ uniform float uDither;
 uniform vec2 uFragOffset;// zamik viewporta hosta, ko risemo v predpomnilnik (isti dither vzorec)
 in vec2 vUV;
 out vec4 fragColor;
+)GLSL";
 
+// Izhod: sRGB, mehko ramo in dither si delita enoprehodni shader in 2. prehod dvoprehodnega mesanja
+static const char* kOutputHelpers = R"GLSL(
 vec3 srgbEncode( vec3 c )
 {
 	c = clamp( c, 0.0, 1.0 );
@@ -74,7 +83,9 @@ float hash12( uvec2 p )
 	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
 	return float( h & 0xffffu ) * ( 1.0 / 65535.0 );
 }
+)GLSL";
 
+static const char* kMixMain = R"GLSL(
 void main()
 {
 	vec3 acc = vec3( 0.0 );
@@ -99,6 +110,64 @@ void main()
 	fragColor = vec4( outc, 1.0 );
 }
 )GLSL";
+static const char* const kFragmentShader[] = { kMixDecl, kOutputHelpers, kMixMain };
+
+// Dvoprehodno mesanje, 1. prehod: vsota prizganih passov v locljivosti paketa (en fragment = en tekstel,
+// texelFetch brez filtriranja), v vmesno teksturo RGBA32F. Linearno filtriranje je linearno, zato je
+// povecava vsote (2. prehod) enaka vsoti povecanih passov (enoprehodni shader) do zaokrozevanja.
+static const char* kSumFragmentShader = R"GLSL(#version 410 core
+uniform sampler2DArray uPasses;
+uniform sampler2DArray uPrev;
+uniform vec4 uLights[ 64 ];
+uniform vec4 uPrevLights[ 64 ];
+uniform int uCount;
+uniform int uPrevCount;
+out vec4 fragColor;
+void main()
+{
+	ivec2 p  = ivec2( gl_FragCoord.xy );
+	vec3 acc = vec3( 0.0 );
+	for( int i = 0; i < uCount; ++i )
+	{
+		vec4 L = uLights[ i ];
+		acc += L.rgb * texelFetch( uPasses, ivec3( p, int( L.w ) ), 0 ).rgb;
+	}
+	for( int i = 0; i < uPrevCount; ++i )
+	{
+		vec4 L = uPrevLights[ i ];
+		acc += L.rgb * texelFetch( uPrev, ivec3( p, int( L.w ) ), 0 ).rgb;
+	}
+	fragColor = vec4( acc, 1.0 );
+}
+)GLSL";
+
+// Dvoprehodno mesanje, 2. prehod: vsota iz 1. prehoda, povecana z istim linearnim filtrom in istimi
+// koordinatami (vUV) kot passi v enoprehodnem shaderju, nato isti izhod (konec kMixMain).
+static const char* kUpDecl = R"GLSL(#version 410 core
+uniform sampler2D uMix;
+uniform int uSoft;
+uniform float uDither;
+uniform vec2 uFragOffset;
+in vec2 vUV;
+out vec4 fragColor;
+)GLSL";
+
+static const char* kUpMain = R"GLSL(
+void main()
+{
+	vec3 acc = texture( uMix, vUV ).rgb;
+	if( uSoft != 0 )
+		acc = softShoulder( acc );
+	vec3 outc = srgbEncode( acc );
+	if( uDither > 0.0 )
+	{
+		uvec2 q = uvec2( gl_FragCoord.xy + uFragOffset );
+		outc += ( hash12( q ) + hash12( q + uvec2( 7919u, 104729u ) ) - 1.0 ) * uDither;
+	}
+	fragColor = vec4( outc, 1.0 );
+}
+)GLSL";
+static const char* const kUpFragmentShader[] = { kUpDecl, kOutputHelpers, kUpMain };
 
 // Kopija predpomnjene slike v hostov FBO (texelFetch, brez filtriranja)
 static const char* kCopyFragmentShader = R"GLSL(#version 410 core
@@ -128,10 +197,10 @@ void main()
 }
 )GLSL";
 
-static GLuint CompileStage( GLenum type, const char* src )
+static GLuint CompileStage( GLenum type, const char* const* src, int parts )
 {
 	GLuint s = glCreateShader( type );
-	glShaderSource( s, 1, &src, nullptr );
+	glShaderSource( s, parts, src, nullptr );
 	glCompileShader( s );
 	GLint ok = 0;
 	glGetShaderiv( s, GL_COMPILE_STATUS, &ok );
@@ -146,10 +215,10 @@ static GLuint CompileStage( GLenum type, const char* src )
 	return s;
 }
 
-static GLuint LinkProgram( const char* vsSrc, const char* fsSrc )
+static GLuint LinkProgram( const char* vsSrc, const char* const* fsSrc, int fsParts = 1 )
 {
-	GLuint vs = CompileStage( GL_VERTEX_SHADER, vsSrc );
-	GLuint fs = CompileStage( GL_FRAGMENT_SHADER, fsSrc );
+	GLuint vs = CompileStage( GL_VERTEX_SHADER, &vsSrc, 1 );
+	GLuint fs = CompileStage( GL_FRAGMENT_SHADER, fsSrc, fsParts );
 	if( !vs || !fs )
 	{
 		if( vs )
@@ -175,6 +244,125 @@ static GLuint LinkProgram( const char* vsSrc, const char* fsSrc )
 		return 0;
 	}
 	return prog;
+}
+
+// ------------------------------------------------------------------ dvoprehodno mesanje
+// Ko je kompozicija precej vecja od paketa (npr. 720p paket v 4K kompoziciji), enoprehodni shader bere
+// vsak prizgan pass v vsakem izhodnem pikslu. Dvoprehodno: 1. prehod sesteje passe v locljivosti paketa
+// v vmesno teksturo, 2. prehod jo enkrat poveca. Prag in format sta izmerjena (README, Performance design).
+static const GLenum kMixFormat = GL_RGBA32F;// 16 B/piksel; RGBA16F bi zaokrozil vsoto na pol float
+static const int kTwoPassRatio  = 4;        // piksli kompozicije > kTwoPassRatio x piksli paketa
+static const int kTwoPassWork   = 44;       // prizgani passi x (piksli kompozicije - paketa) >= kTwoPassWork x piksli paketa
+static const double kMixIdleSec = 2.0;      // vmesna tekstura gre iz VRAM po toliko s brez dvoprehodnega izrisa
+
+// Ali se dvoprehodno mesanje izplaca. Izmerjeno (M3 Pro, 13. 12. 2026, README): prihranek je ~0.0084 ms
+// na prizgan pass in milijon pikslov razlike (kompozicija - paket), strosek dodatnega prehoda pa je
+// sorazmeren velikosti paketa (~0.23 ms pri 720p, ~0.63 ms pri 1080p), zato prag
+// prizgani x (izhod - paket) >= ~36 x paket; 44 je z rezervo za sum meritev. Pri 4x ali manj ni
+// dobicka (720p v 1440p, 1080p v 4K). Pri 720p paketu v 4K: od 6 prizganih passov naprej.
+static bool TwoPassPays( long long outPx, long long packPx, int lit )
+{
+	return outPx > packPx * kTwoPassRatio && (long long)lit * ( outPx - packPx ) >= packPx * kTwoPassWork;
+}
+
+// Samo za test (lpm_harness, prek dlsym), Arena tega ne klice: dvoprehodno -1 = samodejno (prag),
+// 0 = nikoli, 1 = vedno, ko je kompozicija vecja od paketa. Stevca (samo GL nit): izrisi, ki so sli
+// dvoprehodno, in VRAM vseh vmesnih tekstur.
+static std::atomic< int > g_testTwoPass{ -1 };
+static long long g_statTwoPass  = 0;
+static long long g_statMixBytes = 0;// VRAM vseh vmesnih tekstur (AcquireMix / ReleaseMix)
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestSetTwoPass( int mode )
+{
+	g_testTwoPass.store( mode, std::memory_order_relaxed );
+}
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestTwoPassCounters( long long* twoPassDraws, long long* mixBytes )
+{
+	*twoPassDraws = g_statTwoPass;
+	*mixBytes     = g_statMixBytes;
+}
+
+// Vsebino vmesne teksture 1. prehod vsak frame v celoti prepise in 2. prehod jo prebere takoj za tem,
+// nihce kasneje. Zato si jo instance lahko delijo, a samo v istem GL kontekstu: tam GL ukaze izvede po
+// vrsti (prepis naslednje instance pride za branjem prejsnje). Konteksti v share group FBO-jev ne
+// delijo, tudi zato je kljuc kontekst (in velikost). Vse iz GL niti; mutex samo za hladne klice.
+struct MixTarget
+{
+	void* ctx  = nullptr;
+	int w      = 0;
+	int h      = 0;
+	GLuint tex = 0;
+	GLuint fbo = 0;
+	int refs   = 0;
+};
+static std::mutex g_mixMutex;
+static std::vector< std::unique_ptr< MixTarget > > g_mixTargets;
+
+// Hladno: ob vklopu dvoprehodnega mesanja (nova scena ali velikost). nullptr = alokacija ni uspela.
+static MixTarget* AcquireMix( int w, int h )
+{
+	void* ctx = (void*)CGLGetCurrentContext();
+	std::lock_guard< std::mutex > lock( g_mixMutex );
+	for( auto& m : g_mixTargets )
+		if( m->ctx == ctx && m->w == w && m->h == h )
+		{
+			++m->refs;
+			return m.get();
+		}
+	GLint drawFbo = 0, readFbo = 0, tex2d = 0;
+	glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo );
+	glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &readFbo );
+	glGetIntegerv( GL_TEXTURE_BINDING_2D, &tex2d );
+	for( int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i )
+		;// napake hosta poberemo prej, da preverimo samo nasa alokacija
+	std::unique_ptr< MixTarget > m( new MixTarget() );
+	m->ctx  = ctx;
+	m->w    = w;
+	m->h    = h;
+	m->refs = 1;
+	glGenTextures( 1, &m->tex );
+	glBindTexture( GL_TEXTURE_2D, m->tex );
+	glTexImage2D( GL_TEXTURE_2D, 0, kMixFormat, w, h, 0, GL_RGBA, GL_FLOAT, nullptr );
+	// isti filter in robovi kot tekstura passov: povecava je enaka kot v enoprehodnem shaderju
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0 );
+	glBindTexture( GL_TEXTURE_2D, (GLuint)tex2d );
+	glGenFramebuffers( 1, &m->fbo );
+	glBindFramebuffer( GL_FRAMEBUFFER, m->fbo );
+	glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m->tex, 0 );
+	const bool ok = glGetError() == GL_NO_ERROR && glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE;
+	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo );
+	glBindFramebuffer( GL_READ_FRAMEBUFFER, (GLuint)readFbo );
+	if( !ok )
+	{
+		glDeleteFramebuffers( 1, &m->fbo );
+		glDeleteTextures( 1, &m->tex );
+		return nullptr;
+	}
+	g_statMixBytes += (long long)w * h * 16;
+	g_mixTargets.push_back( std::move( m ) );
+	return g_mixTargets.back().get();
+}
+
+// Hladno: zadnja instanca, ki teksturo spusti, jo sprosti (klic v istem kontekstu, DeInitGL ali menjava)
+static void ReleaseMix( MixTarget* m )
+{
+	if( !m )
+		return;
+	std::lock_guard< std::mutex > lock( g_mixMutex );
+	if( --m->refs > 0 )
+		return;
+	glDeleteFramebuffers( 1, &m->fbo );
+	glDeleteTextures( 1, &m->tex );
+	g_statMixBytes -= (long long)m->w * m->h * 16;
+	for( size_t i = 0; i < g_mixTargets.size(); ++i )
+		if( g_mixTargets[ i ].get() == m )
+		{
+			g_mixTargets.erase( g_mixTargets.begin() + (long)i );
+			break;
+		}
 }
 
 // Nacin skupne ure v log (hladno: samo ob spremembi, enkrat za vse instance). Brez tega bi FX
@@ -369,13 +557,16 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 {
 	currentViewport = *vp;
 
-	program     = LinkProgram( kVertexShader, kFragmentShader );
-	copyProgram = LinkProgram( kVertexShader, kCopyFragmentShader );
-	copyWarmProgram = LinkProgram( kVertexShader, kCopyWarmFragmentShader );
-	if( !program || !copyProgram || !copyWarmProgram )
+	program     = LinkProgram( kVertexShader, kFragmentShader, 3 );
+	copyProgram = LinkProgram( kVertexShader, &kCopyFragmentShader );
+	copyWarmProgram = LinkProgram( kVertexShader, &kCopyWarmFragmentShader );
+	sumProgram      = LinkProgram( kVertexShader, &kSumFragmentShader );
+	upProgram       = LinkProgram( kVertexShader, kUpFragmentShader, 3 );
+	if( !program || !copyProgram || !copyWarmProgram || !sumProgram || !upProgram )
 	{
 		FFGLLog::LogToHost( !program ? "Planet6 LightPassMixer: InitGL failed (mix shader), the instance is not created"
-									 : "Planet6 LightPassMixer: InitGL failed (cache copy shader), the instance is not created" );
+									 : ( !sumProgram || !upProgram ) ? "Planet6 LightPassMixer: InitGL failed (two-pass mix shader), the instance is not created"
+																	 : "Planet6 LightPassMixer: InitGL failed (cache copy shader), the instance is not created" );
 		DeInitGL();
 		return FF_FAIL;
 	}
@@ -400,6 +591,18 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 	glUseProgram( program );
 	glUniform1i( glGetUniformLocation( program, "uPasses" ), 0 );
 	glUniform1i( glGetUniformLocation( program, "uPrev" ), 1 );
+	locSumLights     = glGetUniformLocation( sumProgram, "uLights" );
+	locSumPrevLights = glGetUniformLocation( sumProgram, "uPrevLights" );
+	locSumCount      = glGetUniformLocation( sumProgram, "uCount" );
+	locSumPrevCount  = glGetUniformLocation( sumProgram, "uPrevCount" );
+	glUseProgram( sumProgram );
+	glUniform1i( glGetUniformLocation( sumProgram, "uPasses" ), 0 );
+	glUniform1i( glGetUniformLocation( sumProgram, "uPrev" ), 1 );
+	locUpSoft       = glGetUniformLocation( upProgram, "uSoft" );
+	locUpDither     = glGetUniformLocation( upProgram, "uDither" );
+	locUpFragOffset = glGetUniformLocation( upProgram, "uFragOffset" );
+	glUseProgram( upProgram );
+	glUniform1i( glGetUniformLocation( upProgram, "uMix" ), 0 );
 	glUseProgram( 0 );
 
 	glGenVertexArrays( 1, &vao );
@@ -434,6 +637,13 @@ void LightPassMixer::ReleaseScene()
 FFResult LightPassMixer::DeInitGL()
 {
 	ReleaseScene();
+	ReleaseMix( mix );
+	mix = nullptr;
+	if( sumProgram )
+		glDeleteProgram( sumProgram );
+	if( upProgram )
+		glDeleteProgram( upProgram );
+	sumProgram = upProgram = 0;
 	if( program )
 		glDeleteProgram( program );
 	if( copyProgram )
@@ -1026,6 +1236,9 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	const bool loadingBlack = scene && scene->banded && !announcedReady && count == 0;
 	const bool same = !prevScene && !loadingBlack && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
 					  std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
+	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev
+	OutputTarget out;
+	twoPassNow = UpdateMixTarget( !same || !cacheValid, count, same ? 0 : prevCount, nowSec, out );
 	if( !same )
 	{
 		// Luci se spreminjajo: risemo naravnost v hostov FBO, predpomnilnik ni vec veljaven
@@ -1035,7 +1248,7 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 		lastDither = dither;
 		lastTex    = tex;
 		cacheValid = false;
-		DrawPasses( count, prevCount, soft, dither );
+		DrawPasses( count, prevCount, soft, dither, out );
 		return FF_SUCCESS;
 	}
 
@@ -1046,12 +1259,18 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 		if( !EnsureCache() )
 		{
 			glBindFramebuffer( GL_FRAMEBUFFER, pGL->HostFBO );
-			DrawPasses( count, 0, soft, dither );
+			OutputTarget host = out;
+			host.fbo          = pGL->HostFBO;// kot zgoraj: izris gre v hostov FBO
+			DrawPasses( count, 0, soft, dither, host );
 			return FF_SUCCESS;
 		}
 		glBindFramebuffer( GL_FRAMEBUFFER, cacheFbo );
 		glViewport( 0, 0, cacheW, cacheH );
-		DrawPasses( count, 0, soft, dither, (float)vx, (float)vy );
+		OutputTarget cache;
+		cache.fbo     = cacheFbo;
+		cache.w       = cacheW;
+		cache.h       = cacheH;
+		DrawPasses( count, 0, soft, dither, cache, (float)vx, (float)vy );
 		glBindFramebuffer( GL_FRAMEBUFFER, pGL->HostFBO );
 		glViewport( vx, vy, (GLsizei)currentViewport.width, (GLsizei)currentViewport.height );
 		cacheValid = true;
@@ -1081,26 +1300,64 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	return FF_SUCCESS;
 }
 
-void LightPassMixer::DrawPasses( int count, int prevCount, int soft, float dither, float offX, float offY )
+void LightPassMixer::DrawPasses( int count, int prevCount, int soft, float dither, const OutputTarget& out, float offX, float offY )
 {
-	glUseProgram( program );
+	// Dvoprehodno (UpdateMixTarget) samo, ce je vmesna tekstura v velikosti te scene in je stara scena med
+	// pretapljanjem enako velika (ista mreza tekslov)
+	const bool twoPass = twoPassNow && mix && scene && lastTex == scene->tex && mix->w == scene->width &&
+						 mix->h == scene->height && ( prevCount == 0 || ( prevScene->width == mix->w && prevScene->height == mix->h ) );
+	if( twoPass )
+	{
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, mix->fbo );
+		glViewport( 0, 0, mix->w, mix->h );// 1. prehod prepise vso vmesno teksturo
+		glUseProgram( sumProgram );
+		if( count > 0 )
+			glUniform4fv( locSumLights, count, lightsData );
+		if( prevCount > 0 )
+			glUniform4fv( locSumPrevLights, prevCount, prevData );
+		glUniform1i( locSumCount, count );
+		glUniform1i( locSumPrevCount, prevCount );
+	}
+	else
+		glUseProgram( program );
 	// enota 1 ima vedno veljavno teksturo (gonilnik sicer opozarja): stara scena med pretapljanjem,
 	// sicer scena, ki se nalaga (warmTex, se ne vzorci), ali trenutna
 	glActiveTexture( GL_TEXTURE1 );
 	glBindTexture( GL_TEXTURE_2D_ARRAY, prevCount > 0 ? prevScene->tex : ( warmTex ? warmTex : lastTex ) );
 	glActiveTexture( GL_TEXTURE0 );
 	glBindTexture( GL_TEXTURE_2D_ARRAY, lastTex );
-	if( count > 0 )
-		glUniform4fv( locLights, count, lightsData );
-	if( prevCount > 0 )
-		glUniform4fv( locPrevLights, prevCount, prevData );
-	glUniform1i( locCount, count );
-	glUniform1i( locPrevCount, prevCount );
-	glUniform1i( locSoft, soft );
-	glUniform1f( locDither, dither );
-	glUniform2f( locFragOffset, offX, offY );
+	if( !twoPass )
+	{
+		if( count > 0 )
+			glUniform4fv( locLights, count, lightsData );
+		if( prevCount > 0 )
+			glUniform4fv( locPrevLights, prevCount, prevData );
+		glUniform1i( locCount, count );
+		glUniform1i( locPrevCount, prevCount );
+		glUniform1i( locSoft, soft );
+		glUniform1f( locDither, dither );
+		glUniform2f( locFragOffset, offX, offY );
+	}
 	glBindVertexArray( vao );
 	glDrawArrays( GL_TRIANGLES, 0, 3 );
+	if( twoPass )
+	{
+		// 2. prehod: nazaj v cilj (hostov FBO ali predpomnilnik), vsota se poveca enkrat
+		glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+		glActiveTexture( GL_TEXTURE1 );
+		glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+		glActiveTexture( GL_TEXTURE0 );
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, out.fbo );
+		glViewport( out.x, out.y, out.w, out.h );
+		glUseProgram( upProgram );
+		glUniform1i( locUpSoft, soft );
+		glUniform1f( locUpDither, dither );
+		glUniform2f( locUpFragOffset, offX, offY );
+		glBindTexture( GL_TEXTURE_2D, mix->tex );
+		glDrawArrays( GL_TRIANGLES, 0, 3 );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		++g_statTwoPass;
+	}
 	// Pustimo privzeto stanje, kot zahteva FFGL (aktivna enota 0)
 	glBindVertexArray( 0 );
 	glActiveTexture( GL_TEXTURE1 );
@@ -1110,6 +1367,76 @@ void LightPassMixer::DrawPasses( int count, int prevCount, int soft, float dithe
 	glUseProgram( 0 );
 }
 // PERF-HOT-END
+
+// Toplo (izven PERF-HOT): GL stanje hosta, ki ga dvoprehodno mesanje potrebuje, da je slika enaka kot
+// v enem prehodu. Klic samo, ko bi dvoprehodno sicer slo (kompozicija dovolj vecja, dovolj prizganih
+// passov, frame res rise), zato v ostalih primerih ni nobene poizvedbe. 1. prehod rise v NAS FBO, a
+// s hostovim stanjem; zanj so pomembni:
+//  - blend in logic op: vsota bi se zmesala s staro vsebino vmesne teksture (enoprehodno se zmesa s
+//    ciljem hosta, kar 2. prehod ohrani, ce sta izklopljena v 1. prehodu; vklapljati jih ne zelimo);
+//  - scissor: box je v koordinatah hosta, v vmesni teksturi bi odrezal napacen del vsote;
+//  - maska barv: zamaskirani kanali vmesne teksture bi ostali od prejsnjega frame-a.
+// Depth in stencil test nista pomembna (nas FBO nima depth/stencil priklopa, testa vedno uspeta),
+// rasterizer discard tudi ne (oba nacina takrat ne narisata nicesar). Velikosti priklopa hosta ne
+// potrebujemo. Vrnemo tudi vezan FBO in viewport hosta, kamor se 2. prehod vrne. Pet poizvedb, brez
+// glGetError (ta bi pobral tudi napako, ki jo je pustil host).
+bool LightPassMixer::HostStateAllowsTwoPass( OutputTarget& out )
+{
+	GLint fbo = 0, vp[ 4 ] = { 0, 0, 0, 0 };
+	GLboolean mask[ 4 ] = { GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE };
+	glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &fbo );
+	glGetIntegerv( GL_VIEWPORT, vp );
+	glGetBooleanv( GL_COLOR_WRITEMASK, mask );
+	out.fbo = (GLuint)fbo;
+	out.x   = vp[ 0 ];
+	out.y   = vp[ 1 ];
+	out.w   = vp[ 2 ];
+	out.h   = vp[ 3 ];
+	return mask[ 0 ] && mask[ 1 ] && mask[ 2 ] && mask[ 3 ] && !glIsEnabled( GL_BLEND ) && !glIsEnabled( GL_SCISSOR_TEST ) &&
+		   !glIsEnabled( GL_COLOR_LOGIC_OP );
+}
+
+// Toplo (vsak frame, samo primerjave): ali ta frame mesamo dvoprehodno. Pogoji: kompozicija je dovolj
+// vecja od paketa in prizganih passov je dovolj (TwoPassPays), frame res rise (ne samo kopija
+// predpomnilnika), stanje hosta je privzeto, stara scena med pretapljanjem je enako velika. Vmesno
+// teksturo alocira ob prvi rabi (hladno) in jo sprosti takoj, ko geometrija ne ustreza vec (druga scena
+// ali velikost), oziroma po kMixIdleSec brez rabe (miren look, premalo prizganih passov). Preverja se
+// samo, ko klip rise: klip, ki ne rise vec, obdrzi referenco, dokler spet ne rise ali do DeInitGL.
+bool LightPassMixer::UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out )
+{
+	const int mode         = g_testTwoPass.load( std::memory_order_relaxed );
+	const long long outPx  = (long long)currentViewport.width * (long long)currentViewport.height;
+	const long long packPx = scene ? (long long)scene->width * (long long)scene->height : 0;
+	const bool fits        = scene && mode != 0 && outPx > packPx && !( scene->width == mixFailW && scene->height == mixFailH );
+	const int lit          = count + prevCount;
+	// poceni pogoji najprej, GL poizvedbe (HostStateAllowsTwoPass) zadnje
+	const bool use = fits && drawNow && ( mode == 1 ? lit > 0 : TwoPassPays( outPx, packPx, lit ) ) &&
+					 ( prevCount == 0 || ( prevScene->width == scene->width && prevScene->height == scene->height ) ) &&
+					 HostStateAllowsTwoPass( out );
+	if( use )
+	{
+		if( !mix || mix->w != scene->width || mix->h != scene->height )
+		{
+			ReleaseMix( mix );// hladno: prva raba ali nova velikost paketa
+			mix = AcquireMix( scene->width, scene->height );
+			if( !mix )
+			{
+				mixFailW = scene->width;// ne poskusamo vsak frame znova; enoprehodno je enaka slika
+				mixFailH = scene->height;
+				FFGLLog::LogToHost( "Planet6 LightPassMixer: two-pass buffer allocation failed, mixing in one pass" );
+				return false;
+			}
+		}
+		mixLastUse = nowSec;
+		return true;
+	}
+	if( mix && ( !fits || mix->w != scene->width || mix->h != scene->height || nowSec - mixLastUse > kMixIdleSec ) )
+	{
+		ReleaseMix( mix );// hladno
+		mix = nullptr;
+	}
+	return false;
+}
 
 // ------------------------------------------------------------------ setterji (MIDI/OSC nit)
 // Nikoli ne vracamo FF_FAIL: SDK bi ob tem tiho izbrisal instanco.

@@ -74,6 +74,13 @@ def main():
         check(lab + ".process_fails", d.get("process_fails"), 0)
         check(lab + ".fallback_logs", d.get("fallback_logs"), 0)
         check(lab + ".clock_not_live (1 = free-run)", None if not d else 1 - d.get("clock_live", 0), 0)
+    for lab in ("twopass", "twopass_debug"):
+        tp = res.get(lab, {})
+        check(lab + ".fails (threshold, host state, viewport, Scene Fade, shared buffer, freed)", tp.get("twopass_fails"), 0)
+        check(lab + ".max_diff (vs one pass; 1 LSB of 8 bits = 0.0039)", tp.get("twopass_max_diff"), budget["accuracy"]["twopass_max_diff"])
+        check(lab + ".process_fails", tp.get("process_fails"), 0)
+        check(lab + ".fallback_logs", tp.get("fallback_logs"), 0)
+        check(lab + ".glerror", tp.get("glerror"), 0)
     lc = res.get("lifecycle", {})
     check("lifecycle.process_fails", lc.get("process_fails"), 0)
     check("lifecycle.fallback_logs", lc.get("fallback_logs"), 0)

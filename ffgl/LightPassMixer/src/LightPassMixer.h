@@ -17,7 +17,10 @@
 //  - vrednosti parametrov so std::atomic<float> (setterje Arena klice iz MIDI/OSC niti);
 //  - passi so ena 2D array tekstura RGB9E5, deljena med vsemi instancami iste scene;
 //  - vsi efekti in barve se racunajo na CPU na pass (najvec 64 vrednosti), shader samo sesteje
-//    prizgane passe; ko se nic ne spremeni, samo kopiramo predpomnjeno sliko.
+//    prizgane passe; ko se nic ne spremeni, samo kopiramo predpomnjeno sliko;
+//  - paket precej manjsi od kompozicije: vsota v locljivosti paketa, nato ena povecava (dvoprehodno);
+//  - GL stanje beremo samo za dvoprehodno mesanje (HostStateAllowsTwoPass, izven PERF-HOT), in to samo,
+//    ko je kompozicija dovolj vecja od paketa; sicer so GL klici isti kot v v4.1.
 
 #include <FFGLSDK.h>
 
@@ -28,6 +31,8 @@
 
 #include "Effects.h"
 #include "SceneCache.h"
+
+struct MixTarget;// vmesna tekstura dvoprehodnega mesanja (LightPassMixer.cpp)
 
 class LightPassMixer : public CFFGLPlugin
 {
@@ -163,7 +168,20 @@ private:
 	void ReleaseScene();
 	bool EnsureCache();    // hladno: (re)alokacija predpomnilnika ob spremembi velikosti
 	int BuildLights( double dt, int uploadedLayers );
-	void DrawPasses( int count, int prevCount, int soft, float dither, float offX = 0.0f, float offY = 0.0f );
+
+	// Cilj 2. prehoda dvoprehodnega mesanja: FBO in viewport, kamor gre slika (hostov FBO ali predpomnilnik)
+	struct OutputTarget
+	{
+		GLuint fbo = 0;
+		GLint x    = 0;
+		GLint y    = 0;
+		GLint w    = 0;
+		GLint h    = 0;
+	};
+	bool HostStateAllowsTwoPass( OutputTarget& out );// toplo: GL poizvedbe, samo ko bi dvoprehodno sploh prislo v postev
+	// toplo: ali ta frame mesamo dvoprehodno; vmesno teksturo alocira ob prvi rabi, sprosti po kMixIdleSec brez rabe
+	bool UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out );
+	void DrawPasses( int count, int prevCount, int soft, float dither, const OutputTarget& out, float offX = 0.0f, float offY = 0.0f );
 
 	float V( unsigned int id ) const { return values[ id ].load( std::memory_order_relaxed ); }
 
@@ -242,4 +260,22 @@ private:
 	GLint locFragOffset = -1;
 	GLint locCopyOffset = -1;
 	GLint locCopyWarmOffset = -1;
+
+	// Dvoprehodno mesanje (paket precej manjsi od kompozicije): 1. prehod sesteje passe v locljivosti
+	// paketa v vmesno teksturo (mix), 2. prehod jo enkrat poveca in naredi tonemap, sRGB in dither.
+	// Vmesna tekstura je deljena med instancami v istem GL kontekstu (glej MixTarget v .cpp).
+	MixTarget* mix          = nullptr;
+	bool twoPassNow         = false;// ta frame dvoprehodno (UpdateMixTarget), DrawPasses se preveri velikosti
+	double mixLastUse       = 0.0;  // zadnji frame, ki je mesal dvoprehodno (s)
+	int mixFailW            = 0;// velikost, pri kateri alokacija ni uspela (ne poskusamo vsak frame)
+	int mixFailH            = 0;
+	GLuint sumProgram       = 0;
+	GLuint upProgram        = 0;
+	GLint locSumLights      = -1;
+	GLint locSumPrevLights  = -1;
+	GLint locSumCount       = -1;
+	GLint locSumPrevCount   = -1;
+	GLint locUpSoft         = -1;
+	GLint locUpDither       = -1;
+	GLint locUpFragOffset   = -1;
 };
