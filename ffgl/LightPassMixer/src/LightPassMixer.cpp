@@ -25,7 +25,7 @@ static CFFGLPluginInfo PluginInfo(
 	2,                // FFGL API major
 	1,                // FFGL API minor
 	4,                // verzija plugina major (v4: zamrznjena postavitev parametrov po funkciji)
-	1,                // verzija plugina minor (v4.1: Scene Fade na mestu Spare 1)
+	1,                // verzija plugina minor (v4.1: Scene Fade na mestu Spare 1; FFGL nima patch, 4.1.1 je samo v CMake in Info.plist)
 	FF_SOURCE,
 	"Planet6 LightPassMixer: mixes pre-rendered Blender light passes (.lpack) live with dimmer, colour and BPM effects per light group.",
 	"Planet6 LightPassMixer" );

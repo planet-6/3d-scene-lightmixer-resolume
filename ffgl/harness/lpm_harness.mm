@@ -454,6 +454,56 @@ static int TestEffects()
 	p.form     = FORM_STROBE;
 	p.phaseDeg = 0.0f;
 	check( FxLevel( p, 7.02, 0, 4 ) == 1.0f && FxLevel( p, 7.2, 0, 4 ) == 0.0f, "strobe duty" );
+	// Strobe ne uposteva Phase in Dir: pri Phase 360 in vsaki smeri vse fiksture blisnejo hkrati,
+	// prizgane natanko v oknu duty = 0.05 + 0.45 * Width na zacetku vsakega Rate, sicer ugasnjene.
+	{
+		const double rates[] = { 4.0, 1.0, 0.25, 0.125 };
+		const float widths[] = { 0.0f, 0.5f, 1.0f };
+		const int ns[]       = { 1, 6, 14, 64 };
+		bool together = true, window = true;
+		p.phaseDeg = 360.0f;
+		for( int dir = 0; dir < DIR_COUNT; ++dir )
+			for( double rate : rates )
+				for( float wd : widths )
+					for( int n : ns )
+					{
+						p.dir             = dir;
+						p.rate            = rate;
+						p.width           = wd;
+						const double duty = 0.05 + 0.45 * (double)wd;
+						// delezi Rate: tik po zacetku, tik pred koncem okna, tik po oknu, tik pred naslednjim
+						const double xs[] = { 0.0005, duty - 0.001, duty + 0.001, 0.5 * ( duty + 1.0 ), 0.9995 };
+						for( int k = 0; k < 9; ++k )
+							for( double x : xs )
+							{
+								const double beats = ( (double)k + x ) * rate;
+								const float expect = x < duty ? 1.0f : 0.0f;
+								const float l0     = FxLevel( p, beats, 0, n );
+								window             = window && l0 == expect;
+								for( int i = 1; i < n; ++i )
+									together = together && FxLevel( p, beats, i, n ) == l0;
+							}
+					}
+		check( together, "strobe all fixtures together (phase 360, every dir)" );
+		check( window, "strobe on exactly in the duty window of each rate" );
+		p.dir   = DIR_FWD;
+		p.rate  = 1.0;
+		p.width = 0.0f;
+		// Size 0 = brez vpliva, tudi med bliskom; Size 50 % = med 0.5 in 1
+		p.size = 0.0f;
+		check( FxLevel( p, 3.01, 2, 6 ) == 1.0f && FxLevel( p, 3.5, 2, 6 ) == 1.0f, "strobe size 0" );
+		p.size = 0.5f;
+		check( FxLevel( p, 3.01, 2, 6 ) == 1.0f && near( FxLevel( p, 3.5, 2, 6 ), 0.5f, 1e-6f ), "strobe size 50" );
+		p.size = 1.0f;
+		// Pulse se vedno tece cez fiksture (Phase 360): ob beatu 0 sveti fikstura 0, ob beatu 1 fikstura 1
+		p.form  = FORM_PULSE;
+		p.width = 0.5f;
+		check( FxLevel( p, 0.05, 0, 6 ) > 0.5f && FxLevel( p, 0.05, 1, 6 ) == 0.0f, "pulse phases across fixtures (beat 0)" );
+		check( FxLevel( p, 1.05, 1, 6 ) > 0.5f && FxLevel( p, 1.05, 0, 6 ) == 0.0f, "pulse phases across fixtures (beat 1)" );
+		p.form     = FORM_STROBE;
+		p.width    = 0.0f;
+		p.phaseDeg = 0.0f;
+	}
 	// Wave: vrh ob udarcu, obseg 0..1
 	p.form  = FORM_WAVE;
 	p.width = 1.0f;

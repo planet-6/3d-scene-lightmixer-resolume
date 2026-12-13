@@ -6,6 +6,7 @@
 //  - Rate je mreza v beatih: dolzina enega "udarca" (korak chase-a, blisk strobe-a, val).
 //  - Phase je zamik med sosednjima fiksturama v stopinjah enega Rate:
 //    360 = naslednja fikstura en Rate kasneje (klasicen chase), 0 = vse hkrati.
+//    Strobe in Random ne upostevata Phase in Dir: strobe blisne vse izbrane fiksture hkrati.
 //  - Cikel efekta je celo stevilo Rate-ov, zato vsak cikel zacne na mrezi beata.
 //  - Size 0 = efekt nima vpliva (nivo 1), 100 % = poln efekt.
 //  - Vrstni red fikstur = vrstni red izbire (skupine po vrsti, v skupini fiksture po vrsti),
@@ -157,6 +158,8 @@ inline float Waveform( int form, double h, double u, double C, float width )
 	}
 	case FORM_STROBE:
 	{
+		// trd blisk na zacetku vsakega Rate; prizgan duty = 5 do 50 % enega Rate (Width 0 do 100 %).
+		// FxLevel klice to z h = delez trenutnega Rate, enako za vse fiksture.
 		const double duty = 0.05 + 0.45 * (double)width;
 		return h < duty ? 1.0f : 0.0f;
 	}
@@ -197,6 +200,14 @@ inline float FxLevel( const FxParams& p, double beats, int i, int n )
 			const uint32_t h = Hash32( step * 0x9E3779B9U ^ p.seed ^ ( (uint32_t)i * 0x85EBCA6BU ) );
 			w                = ( h & 0xFFFFFF ) < (uint32_t)( p.width * 16777215.0f ) ? 1.0f : 0.0f;
 		}
+	}
+	else if( p.form == FORM_STROBE )
+	{
+		// Strobe: vse izbrane fiksture blisnejo hkrati ob vsakem Rate. Phase in Dir ne vplivata
+		// (sicer bi blisk tekel od fiksture do fiksture kot chase in bi bil videti kot Pulse).
+		// Enako kot prej pri Phase 0, le brez FixturePositions, zato ni drazje.
+		const double u = Frac( t );
+		w              = Waveform( FORM_STROBE, u, u, 1.0, p.width );
 	}
 	else
 	{

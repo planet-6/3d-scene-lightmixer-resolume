@@ -106,7 +106,7 @@ tools/install_plugin.sh     # build, ad-hoc sign, copy into the dev folder ~/Doc
 `install_plugin.sh` installs into the developer folder `~/Documents/Resolume/Extra Effects`, not Arena's default `~/Documents/Resolume Arena/Extra Effects`: add it once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Restart Arena after installing. Requirements: Xcode command line tools and CMake 3.20 or newer. In an existing clone without the SDK, run `git submodule update --init ffgl/sdk`.
 
 - `tools/perf_check.sh` runs the full test and performance gate (see [Testing](#testing)).
-- `tools/make_release.sh v4.1.0` needs a clean, committed tree (or `--allow-dirty`) and builds a release from scratch in `build-release/` (universal, ad-hoc signed, verified, tested with `perf_check.sh` unless `--skip-tests`) and writes the zip (with `Install.command` and `INSTALL.txt` from `tools/release/`), `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.0/`. The version must match `project(... VERSION)` in `ffgl/LightPassMixer/CMakeLists.txt`; notes come from `tools/release/<version>.md`.
+- `tools/make_release.sh v4.1.1` needs a clean, committed tree (or `--allow-dirty`) and builds a release from scratch in `build-release/` (universal, ad-hoc signed, verified, tested with `perf_check.sh` unless `--skip-tests`) and writes the zip (with `Install.command` and `INSTALL.txt` from `tools/release/`), `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.1/`. The version must match `project(... VERSION)` in `ffgl/LightPassMixer/CMakeLists.txt`; notes come from `tools/release/<version>.md`.
 
 ### Repository layout
 

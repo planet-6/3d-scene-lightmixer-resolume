@@ -146,6 +146,9 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - `Size` 0 = no effect.
 - `Width`: chase tail, wave softness, pulse decay, strobe duty, or Random density.
 - Selection order is groups in order, then fixtures in order, as in grandMA. A chase runs across every group whose toggle is on.
+- `Strobe` (v4.1.1) flashes **all** selected fixtures (every fixture in every group whose FX toggle is on) together, hard on and off, once per `Rate`. Each flash starts on the Rate grid and stays on for 5 % of one Rate at `Width` 0 up to 50 % at `Width` 100 % (`0.05 + 0.45 x Width`), then is off until the next Rate; at `Rate` 1/4 beat and `Width` 50 % that is four flashes per beat, each 27.5 % of a quarter beat long. `Phase` and `Dir` are ignored. Their rows stay visible, so the FX block keeps its shape when `Form` changes during a show (the same holds for `Random`). Up to v4.1.0 the flash followed `Phase` and walked from fixture to fixture like a chase, so it looked like `Pulse` with hard edges. For a flash that runs across the fixtures, use `Pulse` (soft decay) or `Chase` with `Width` 0 (hard steps).
+- `Random` also ignores `Phase` and `Dir`: every Rate it picks new fixtures.
+- `Fade` (top block) smooths the FX too: with `Fade` above 0 the strobe edges and chase steps are softened and short flashes may no longer reach full level. Use `Fade` 0 (Off) for hard flashes.
 
 ### Colour
 
@@ -167,7 +170,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 ### Looks
 
 - A look is a clip with the same `.lpack`. The texture is shared, so 20 looks cost one scene in VRAM.
-- `Fade` smooths every change inside a clip (dimmer, colour, FX, blackout) in linear light. It has a lamp-like curve, keeps the hue, and ends in about 4.6 x Fade at any brightness.
+- `Fade` smooths every change inside a clip (dimmer, colour, FX, blackout) in linear light. It has a lamp-like curve, keeps the hue, and ends in about 4.6 x Fade at any brightness. It also softens FX edges (strobe, chase steps), so set it to 0 (Off) for hard strobe flashes.
 - Switching between look clips uses Arena's layer transition.
   - Automatic takeover of the previous clip's levels was tried and removed. FFGL does not tell a plugin whether a new clip replaced another one on the same layer or runs on a second layer, so any timing heuristic misfires in some setup (code review, 12. 12. 2026).
   - A deterministic way would be look slots inside one clip. That is not built.
@@ -268,4 +271,4 @@ tools/install_plugin.sh     # universal arm64 + x86_64, ad-hoc signed, into ~/Do
 - `install_plugin.sh` builds the `LightPassMixer` target in the existing build directory (configure it once with the `cmake -S` line), signs `Planet6 LightPassMixer.bundle`, replaces any older copy in `~/Documents/Resolume/Extra Effects` and prints its architectures. That is a developer folder: Arena's default is `~/Documents/Resolume Arena/Extra Effects`, so add this one once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Users install the release zip with its `Install.command`.
 - Restart Arena after installing; it reads plugins at startup.
 - `tools/perf_check.sh` builds into the same directory (also the Debug bundle and `lpm_harness`); it needs the pack from "Making a light-pass bundle".
-- `tools/make_release.sh v4.1.0 [--skip-tests] [--allow-dirty]` builds a release from scratch in `build-release/` (this build directory stays untouched), signs and verifies it, runs `perf_check.sh` on it (`LPM_BUILD`) and writes the zip for GitHub Releases, `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.0/`.
+- `tools/make_release.sh v4.1.1 [--skip-tests] [--allow-dirty]` builds a release from scratch in `build-release/` (this build directory stays untouched), signs and verifies it, runs `perf_check.sh` on it (`LPM_BUILD`) and writes the zip for GitHub Releases, `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.1/`.
