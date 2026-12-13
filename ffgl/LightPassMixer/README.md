@@ -11,7 +11,7 @@ No Wire required.
 1. `blender/build_scene.py` builds the scene. Every fixture is its own Cycles light group.
 2. `blender/setup_passes.py` creates the compositor: a denoise per pass, a multilayer EXR and PNGs.
 3. Render (F12 or `bpy.ops.render.render(write_still=True)`).
-4. `blender -b --python blender/verify_passes.py` checks additivity and writes `scene.json`. Group order is the chase order.
+4. `blender -b --python blender/verify_passes.py` checks additivity and writes `scene.json`. Group order is the chase order. It stops with an error (and writes nothing) if a light group in the EXR is missing from its `GROUPS` table, or a `GROUPS` entry is missing from the EXR, so no light drops out of the pack silently. Poor additivity of the raw passes (above 1 %) only prints a warning.
 5. `blender -b --factory-startup --python blender/export_pack.py` writes `renders/passes/temple.lpack`.
 6. In Arena, load **P6 LightPassMixr** as a source and pick the `.lpack` in its `Scene` parameter.
 
@@ -74,7 +74,8 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 
 - One process-wide clock follows Arena's `SetBeatInfo`, so every instance and every look clip is phase-locked.
 - The clock checks the BPM, and if barPhase stays frozen for more than 1 s it counts time from BPM instead. In that free-run mode it counts the whole elapsed time (also across Arena stalls, capped at 10 s), so chases stay on the tempo grid.
-- Every clock mode change is logged once per process: "clock follows the host bar phase", or "FX free-run at N BPM" with the reason (transport stopped, no beat info from the host, invalid BPM). A free-run mode is logged after it has lasted 1 s.
+- Every clock mode change is logged once per process: "clock follows the host bar phase", or "FX free-run at N BPM" with the reason: the host bar phase stopped moving (transport stopped?), the host sent an invalid bar phase or an invalid BPM, or no instance receives beat info from the host (never, or the instance that did was removed).
+  - Following the host phase is logged at once. A free-run mode is logged after it has lasted 1 s, so a stopped transport shows up in the log about 2 s after the stop (1 s to detect the frozen phase, then 1 s).
 
 ### Looks
 
@@ -93,7 +94,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - If the group names differ at the same slot, the log warns ("group 3 is now ..."). Keep the group order identical in every export.
 - Choosing the same path again reloads it when the last load failed (disk not mounted) or when the file is newer (re-exported from Blender). The scene cache compares mtime, size and inode, so instances that still use the old export keep it until they release it.
 - A failed load keeps the current scene on the output (log: "keeping the current scene").
-- A load that has not finished after 10 s is logged once ("still loading ... k of n passes on the GPU").
+- A load where no pass reaches the GPU for 10 s of rendering is logged once ("made no progress for 10 s ... k of n passes on the GPU"). Only time while the clip renders counts, so a clip that is not drawn or a slow but working disk does not raise it.
 - Passes that are in no group (or in a group beyond 8) can never be lit; the log says how many. A header whose `layers` / `groups` count does not match its lists is rejected.
 - A pack above 3 GiB of passes is rejected before any allocation, and a failed GPU allocation is reported instead of continuing.
 - The crossfade mixes both scenes in linear light in the same shader pass (old scene weight 1 - t, new t, smoothstep curve), like both rigs lit at once. It costs the lit passes of both scenes only while it runs; no extra framebuffer.

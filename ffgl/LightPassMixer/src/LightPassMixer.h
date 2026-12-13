@@ -178,7 +178,10 @@ private:
 	std::atomic< bool > sceneDirty{ false };
 	std::atomic< bool > loadFailed{ false };    // zadnje nalaganje ni uspelo: isto pot lahko izberes znova
 	std::atomic< uint64_t > loadedSig{ 0 };      // podpis nalozene datoteke: nov izvoz na isto pot = ponovno nalaganje
-	std::chrono::steady_clock::time_point loadStart;// zacetek nalaganja (log, ce traja vec kot 10 s)
+	// Nalaganje brez napredka: log, ko se 10 s klicev PumpScene noben sloj ne premakne na GPU
+	std::chrono::steady_clock::time_point lastPump;
+	int loadProgress    = -1; // zadnje videno stevilo slojev na GPU
+	double loadStallSec = 0.0;// cas brez napredka (samo med klici PumpScene)
 	bool slowLoadLogged = true;
 
 	// Menjava scene brez crnine: dokler nova scena (nextScene) ni v celoti na GPU, risemo staro.

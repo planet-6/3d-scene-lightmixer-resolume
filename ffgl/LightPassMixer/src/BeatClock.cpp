@@ -22,6 +22,7 @@ struct ClockState
 	double modeSince   = 0.0;
 	float freeBpm      = 120.0f;
 	float rawBpm       = 120.0f;
+	float rawPhase     = 0.0f;
 };
 ClockState g_clock;
 }// namespace
@@ -90,18 +91,22 @@ double BeatClock::Update( double nowSec, float bpm, float barPhase, bool hostSee
 	c.lastBarPhase = phaseOk ? barPhase : -1.0f;
 
 	// nacin za log (brez logiranja tukaj: porocilo prevzame TakeModeChange)
-	const int mode = c.live ? CLOCK_LIVE : ( c.lastHost < -1.0e8 ? CLOCK_NO_HOST : ( safeBpm != bpm ? CLOCK_BAD_BPM : CLOCK_FREE_HOST_BPM ) );
+	// (posodobitev brez informacije hosta pride sem samo, ce je nobena instanca ni imela 0.5 s)
+	int mode = CLOCK_LIVE;
+	if( !c.live )
+		mode = !hostSeen ? CLOCK_NO_HOST : ( safeBpm != bpm ? CLOCK_BAD_BPM : ( phaseOk ? CLOCK_PHASE_FROZEN : CLOCK_PHASE_INVALID ) );
 	if( mode != c.mode )
 	{
 		c.mode      = mode;
 		c.modeSince = nowSec;
 	}
 	c.freeBpm = safeBpm;
-	c.rawBpm  = bpm;
+	c.rawBpm   = bpm;
+	c.rawPhase = barPhase;
 	return c.beats;
 }
 
-int BeatClock::TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut )
+int BeatClock::TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut, float& rawPhaseOut )
 {
 	ClockState& c = g_clock;
 	if( !c.initialised || c.mode == c.reportedMode )
@@ -111,6 +116,7 @@ int BeatClock::TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut )
 	c.reportedMode = c.mode;
 	bpmOut         = c.freeBpm;
 	rawBpmOut      = c.rawBpm;
+	rawPhaseOut    = c.rawPhase;
 	return c.mode;
 }
 // PERF-HOT-END

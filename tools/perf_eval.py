@@ -116,6 +116,10 @@ def main():
     json.dump(report, open(os.path.join(PERF, "report.json"), "w"), indent=2)
     for r in rows:
         print("%-4s %-52s %10s  <= %s" % ("OK" if r["ok"] else "FAIL", r["check"], r["value"], r["limit"]))
+    # Katera rezervna pot: perf_check zavrze stderr harnessa, zato prve vrstice pridejo iz porocila
+    for lab, d in sorted(res.items()):
+        if d.get("fallback_logs"):
+            print("FALLBACK %s: %s" % (lab, d.get("fallback_first", "?")))
     for line in info:
         print("INFO", line)
     print("PERF CHECK:", "PASS" if ok else "FAIL")

@@ -58,20 +58,46 @@ static int g_processFails = 0;// FF_PROCESS_OPENGL, ki ni vrnil FF_SUCCESS (meri
 
 // Vrstice loga, s katerimi plugin javi rezervno pot (predpomnilnik, shader, nalaganje, skupine,
 // prosti tek ure). Testi glavne poti zahtevajo 0, sicer bi tiho merili ali primerjali rezervno pot.
+// Vzorci so tocni zacetki sporocil plugina (pot paketa, npr. /Volumes/shaders/x.lpack, ne zadane);
+// sporocila, kjer je pot pred vzorcem, imajo dovolj dolg rep.
+static const char* const kFallbackMarkers[] = { "Planet6 LightPassMixer shader error:", "Planet6 LightPassMixer: shader link failed",
+												"Planet6 LightPassMixer: InitGL failed", "Planet6 LightPassMixer: output cache allocation failed",
+												"Planet6 LightPassMixer: cannot load ", "Planet6 LightPassMixer: scene has more than 8 groups",
+												" are in no usable group and stay dark", " has no light groups, nothing can be lit",
+												"Planet6 LightPassMixer: clock: ", " made no progress for 10 s" };
+static bool IsFallbackLog( const std::string& l )
+{
+	for( const char* m : kFallbackMarkers )
+		if( l.find( m ) != std::string::npos )
+			return true;
+	return false;
+}
 static int FallbackLogs()
 {
-	static const char* const kMarkers[] = { "cache allocation failed", "shader", "InitGL failed", "cannot load", "no usable group",
-											"no light groups", "more than 8 groups", "free-run", "still loading" };
 	int n = 0;
 	for( const std::string& l : g_logs )
-		for( const char* m : kMarkers )
-			if( l.find( m ) != std::string::npos )
-			{
-				fprintf( stderr, "fallback log: %s\n", l.c_str() );
-				++n;
-				break;
-			}
+		n += IsFallbackLog( l ) ? 1 : 0;
 	return n;
+}
+// Prve (najvec 3) vrstice rezervne poti kot JSON niz: perf_check zavrze stderr, zato gredo v porocilo
+static std::string FallbackFirstJson()
+{
+	std::string out = "\"";
+	int n           = 0;
+	for( const std::string& l : g_logs )
+	{
+		if( !IsFallbackLog( l ) || n >= 3 )
+			continue;
+		if( n++ > 0 )
+			out += " | ";
+		for( char ch : l )
+		{
+			if( ch == '"' || ch == '\\' )
+				out += '\\';
+			out += ( (unsigned char)ch < 0x20 ) ? ' ' : ch;
+		}
+	}
+	return out + "\"";
 }
 static int LogCount( const char* what )
 {
@@ -528,14 +554,14 @@ static int TestEffects()
 	// Nacin ure za log: LIVE takoj, prosti tek sele po 1 s, vsaka sprememba enkrat
 	{
 		BeatClock::ResetForTests();
-		float fb = 0.0f, rb = 0.0f;
+		float fb = 0.0f, rb = 0.0f, rp = 0.0f;
 		double t = 300.0;
 		int live = 0, other = 0;
 		for( int f = 0; f < 120; ++f )
 		{
 			const double bars = ( f / 60.0 ) * 120.0 / 60.0 / 4.0;
 			BeatClock::Update( t, 120.0f, (float)( bars - std::floor( bars ) ), true );
-			const int m = BeatClock::TakeModeChange( t, fb, rb );
+			const int m = BeatClock::TakeModeChange( t, fb, rb, rp );
 			live += m == CLOCK_LIVE;
 			other += m >= 0 && m != CLOCK_LIVE;
 			t += 1.0 / 60.0;
@@ -545,7 +571,7 @@ static int TestEffects()
 		for( int f = 0; f < 240; ++f )// faza obstane: po 1 s prosti tek, porocilo po nadaljnji 1 s
 		{
 			BeatClock::Update( t, 128.0f, 0.25f, true );
-			freeHost += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_FREE_HOST_BPM;
+			freeHost += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_PHASE_FROZEN;
 			t += 1.0 / 60.0;
 		}
 		check( freeHost == 1 && fb == 128.0f, "clock mode: frozen phase reported once with host BPM" );
@@ -554,16 +580,32 @@ static int TestEffects()
 		for( int f = 0; f < 90; ++f )
 		{
 			BeatClock::Update( t, 120.0f, 0.0f, false );
-			noHost += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_NO_HOST;
+			noHost += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_NO_HOST;
 			t += 1.0 / 60.0;
 		}
 		for( int f = 0; f < 90; ++f )
 		{
 			BeatClock::Update( t, std::nanf( "" ), 0.5f, true );
-			badBpm += BeatClock::TakeModeChange( t, fb, rb ) == CLOCK_BAD_BPM;
+			badBpm += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_BAD_BPM;
 			t += 1.0 / 60.0;
 		}
 		check( noHost == 1 && badBpm == 1 && fb == 120.0f, "clock mode: no host info and invalid BPM reported" );
+		int badPhase = 0;
+		for( int f = 0; f < 90; ++f )// veljaven BPM, faza NaN: ne "transport stopped", ampak neveljavna faza
+		{
+			BeatClock::Update( t, 120.0f, std::nanf( "" ), true );
+			badPhase += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_PHASE_INVALID;
+			t += 1.0 / 60.0;
+		}
+		// zadnja instanca z informacijo hosta je odstranjena: ostale nimajo SetBeatInfo
+		int lost = 0;
+		for( int f = 0; f < 120; ++f )
+		{
+			BeatClock::Update( t, 120.0f, 0.0f, false );
+			lost += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_NO_HOST;
+			t += 1.0 / 60.0;
+		}
+		check( badPhase == 1 && lost == 1, "clock mode: invalid phase and lost host info reported" );
 	}
 	check( BeatClock::SanitizeBpm( std::nanf( "" ) ) == 120.0f && BeatClock::SanitizeBpm( 0.0f ) == 120.0f && BeatClock::SanitizeBpm( 5000.0f ) == 999.0f,
 		   "sanitize bpm" );
@@ -701,8 +743,8 @@ static int Render( const char* bundle, const char* lpack, const char* out, int w
 	// glavna pot: noben frame ni padel, ni rezervne poti (npr. predpomnilnik ni uspel, zato "cached"
 	// slika ne bi bila iz predpomnilnika), ura sledi fazi hosta (ne prosti tek po privzetem BPM)
 	printf( "{\"render\": \"%s\", \"direct\": \"%s.direct\", \"width\": %d, \"height\": %d, \"process_fails\": %d, \"fallback_logs\": %d, "
-			"\"clock_live\": %d, \"glerror\": %u}\n",
-			out, out, w, h, g_processFails, FallbackLogs(), LogCount( "clock follows the host bar phase" ) > 0 ? 1 : 0, glGetError() );
+			"\"fallback_first\": %s, \"clock_live\": %d, \"glerror\": %u}\n",
+			out, out, w, h, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), LogCount( "clock follows the host bar phase" ) > 0 ? 1 : 0, glGetError() );
 	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
 	return 0;
 }
@@ -913,12 +955,12 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"first_frame_ms\": %.1f, \"reloads\": %d, \"reload_frame_max_ms\": %.2f, \"scenario\": %d, "
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
 			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
-			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"glerror\": %u}\n",
+			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
 			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
-			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), glGetError() );
+			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError() );
 	return 0;
 }
 
@@ -947,8 +989,8 @@ static int Lifecycle( const char* bundle, const char* lpack, int cycles )
 		fp.push_back( FootprintMB() );
 	}
 	printf( "{\"mode\": \"lifecycle\", \"cycles\": %d, \"footprint_first_mb\": %.1f, \"footprint_last_mb\": %.1f, \"growth_mb\": %.1f, "
-			"\"process_fails\": %d, \"fallback_logs\": %d}\n",
-			cycles, fp.front(), fp.back(), fp.back() - fp.front(), g_processFails, FallbackLogs() );
+			"\"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s}\n",
+			cycles, fp.front(), fp.back(), fp.back() - fp.front(), g_processFails, FallbackLogs(), FallbackFirstJson().c_str() );
 	return 0;
 }
 

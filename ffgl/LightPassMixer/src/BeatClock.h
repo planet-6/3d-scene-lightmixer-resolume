@@ -14,10 +14,11 @@ namespace lpm
 // Nacin ure (za log): ali FX res sledijo Areni ali tecejo prosto po BPM (in zakaj)
 enum ClockMode : int
 {
-	CLOCK_LIVE = 0,      // sledi barPhase hosta
-	CLOCK_FREE_HOST_BPM, // faza hosta miruje (ustavljen transport): prosti tek po BPM hosta
-	CLOCK_NO_HOST,       // host ni nikoli poslal SetBeatInfo: prosti tek po privzetem BPM
-	CLOCK_BAD_BPM,       // host je poslal neveljaven BPM: prosti tek po popravljenem BPM
+	CLOCK_LIVE = 0,     // sledi barPhase hosta
+	CLOCK_PHASE_FROZEN, // veljavna faza hosta miruje (ustavljen transport?): prosti tek po BPM hosta
+	CLOCK_PHASE_INVALID,// host poslje neveljavno fazo (NaN ali izven 0..1): prosti tek po BPM hosta
+	CLOCK_NO_HOST,      // nobena instanca ne dobi SetBeatInfo (nikoli ali ne vec): prosti tek po BPM instance
+	CLOCK_BAD_BPM,      // host je poslal neveljaven BPM: prosti tek po popravljenem BPM
 	CLOCK_MODE_COUNT
 };
 
@@ -30,8 +31,8 @@ public:
 	static float SanitizeBpm( float bpm );
 	// Vrne nov nacin ure enkrat na spremembo (za vse instance v procesu skupaj), sicer -1.
 	// LIVE takoj, nacine prostega teka sele, ko trajajo 1 s (ob zagonu je ura en frame prosta).
-	// bpmOut: BPM prostega teka, rawBpmOut: BPM, kot ga je poslal host.
-	static int TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut );
+	// bpmOut: BPM prostega teka, rawBpmOut / rawPhaseOut: BPM in faza, kot ju je poslal host.
+	static int TakeModeChange( double nowSec, float& bpmOut, float& rawBpmOut, float& rawPhaseOut );
 	// Samo za teste: zacetno stanje
 	static void ResetForTests();
 };
