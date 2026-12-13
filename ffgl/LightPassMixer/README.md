@@ -6,14 +6,104 @@ Plays pre-rendered Blender light passes live in Resolume Arena like a lighting d
 dimmer, colour and BPM-synced effects per light group, mixed in linear light.
 No Wire required.
 
-## Pipeline
+## Why one source per scene
 
-1. `blender/build_scene.py` builds the scene. Every fixture is its own Cycles light group.
-2. `blender/setup_passes.py` creates the compositor: a denoise per pass, a multilayer EXR and PNGs.
-3. Render (F12 or `bpy.ops.render.render(write_still=True)`).
-4. `blender -b --python blender/verify_passes.py` checks additivity and writes `scene.json`. Group order is the chase order. It stops with an error (and writes nothing) if a light group in the EXR is missing from its `GROUPS` table, or a `GROUPS` entry is missing from the EXR, so no light drops out of the pack silently. Poor additivity of the raw passes (above 1 %) only prints a warning.
-5. `blender -b --factory-startup --python blender/export_pack.py` writes `renders/passes/temple.lpack`.
-6. In Arena, load **P6 LightPassMixr** as a source and pick the `.lpack` in its `Scene` parameter.
+- Arena composites layers in display space, so one Arena layer per pass with Add is not linear light, every layer clips at 1.0, and one tonemap over the sum is impossible.
+- One instance per group has the same problem, defeats the output cache and gives each instance its own phase.
+- So one FFGL source mixes all passes of a scene (linear-light sum, one tonemap, one shared texture), and the FX are console-style slots assigned to groups (grandMA3 phasers / MagicQ FX).
+
+## Making a light-pass bundle (.lpack)
+
+A bundle is one `.lpack` file: every light pass of one Blender scene, packed for the GPU, plus the group table the plugin shows as strips. The Blender scenes, renders and packs are not in git (see `.gitignore`); the scripts in `blender/` rebuild them.
+
+### Prerequisites
+
+- **Blender 5.x** (`setup_passes.py` uses the 5.x compositor API). Tested with Blender 5.2.1 LTS at `/Applications/Blender.app/Contents/MacOS/Blender`, the path `tools/perf_check.sh` uses.
+- Blender's bundled Python runs every script; `verify_passes.py`, `export_pack.py` and `tools/compare_render.py` need its `numpy` and `OpenImageIO`, so run them with Blender, not the system `python3`.
+- Cycles renders on the Metal GPU. `build_scene.py` turns Metal on in Blender's preferences only for its own session: preferences are not saved in the `.blend`, and a background run does not save them. Without Metal it prints `WARN: Metal GPU ni na voljo ...` and renders on the CPU (much slower). The render in step 3 is a new Blender session, so set Metal once in Preferences > System > Cycles Render Devices on every Mac that renders: if it is off there, `-f 1` renders on the CPU without any warning.
+- All paths are absolute: each script has `PROJECT_DIR = "/Users/gregor/Documents/world_lights_resolume"` at the top (also `tools/compare_render.py`). If the repo moves, change it there.
+
+### Steps
+
+Run from the repo root (`B=/Applications/Blender.app/Contents/MacOS/Blender`). Each script can also run inside an open Blender (Text Editor or MCP) with `exec(open(".../blender/<script>.py").read())`.
+
+```sh
+$B -b --python blender/build_scene.py                          # 1. scene, saves blender/temple.blend
+$B -b blender/temple.blend --python blender/setup_passes.py    # 2. compositor, saves into the .blend
+$B -b blender/temple.blend -f 1                                # 3. render frame 1 (or F12 in the open file)
+$B -b --python blender/verify_passes.py                        # 4. check, scene.json
+$B -b --factory-startup --python blender/export_pack.py        # 5. renders/passes/temple.lpack
+```
+
+1. `build_scene.py` deletes everything in the current file, builds the test temple (6 LED tube columns, statue spot, 2 window spots with sky, 4 ceiling battens, haze, world) and saves it as `blender/temple.blend`, overwriting it. Every fixture (and the world, `ambient`) is its own Cycles light group, 14 in all. Render settings: Cycles, 1280x720, Standard view, exposure 0, no clamping, denoising data stored. This is how to get `temple.blend` back; manual edits to it are lost on the next run. No arguments.
+2. `setup_passes.py` needs the scene open (it ends with `save_mainfile`). It builds the compositor tree `LightPass_Comp`: per light group the raw pass and an OIDN-denoised pass (albedo + normal) into one multilayer EXR, and the denoised pass as a 16-bit PNG; the same for Combined. It sets 256 samples and turns Cycles' own denoiser off (each pass is denoised separately). No arguments.
+3. Render **frame 1** (on the CPU without a warning if Metal is off in Blender's preferences, see Prerequisites): the File Output nodes add the frame number, and steps 4 and 5 read `lightpasses0001.exr`. The main render image goes to the scene's output path (Blender's default `/tmp/`) and is not used.
+4. `verify_passes.py` reads the EXR and:
+   - **stops with an error and writes nothing** (`GROUPS se ne ujema z EXR: brez skupine [...], manjka v EXR [...]`) if a light group in the EXR is missing from its `GROUPS` table or a `GROUPS` entry is missing from the EXR, so no light drops out of the pack silently;
+   - checks additivity: the sum of the raw passes must equal raw Combined. Above 1 % it prints `WARN additivity: ...` and continues (the mixer sums passes, so check the scene: clamping, light groups missing on emissive objects). The denoised sum versus denoised Combined differs a little by nature and is informational only;
+   - prints `VERIFY {...}` (the errors) and one `PASS <name> {mean, max, pct_over_1}` line per pass. `pct_over_1` is the share of pixels above 1.0: clipped in the PNGs, kept in the EXR and the `.lpack`;
+   - renames the PNGs (`col_L10001.png` to `col_L1.png`) and writes `scene.json`, `verify_report.json`, `contact_sheet.png` (all passes) and `relight_test.png` (a coloured test relight).
+5. `export_pack.py` reads `scene.json` and the EXR, packs the denoised passes as RGB9E5 and writes the pack atomically (`temple.lpack.tmp`, then rename). It prints `PACK {path, size_mb, width, height, layers, vram_mb, rgb9e5_max_rel_err}`; the error should be about 0.002. It stops if a layer from `scene.json` is missing in the EXR (`V EXR manjkajo plasti`) or the header exceeds 4096 bytes (`Glava je predolga`, too many or too long names). No arguments: the output name is `OUT_PATH` at the top of the script.
+
+The order matters: `verify_passes.py` writes the `scene.json` that `export_pack.py` reads.
+
+### Groups
+
+- The `GROUPS` table at the top of `verify_passes.py` decides what Arena shows: each entry is one strip (`G1` to `G8`, in table order), and its list is the fixtures (Cycles light groups) of that group in chase order.
+  ```python
+  GROUPS = {
+      "Column LEDs": ["col_L1", "col_L2", "col_L3", "col_R3", "col_R2", "col_R1"],
+      "Statue": ["statue"],
+      ...
+  }
+  ```
+- The group name becomes the display name of the strip and the toggles in Arena; short names read best.
+- Group and light group names must be **ASCII**: `export_pack.py` writes the header with `.encode("ascii")` and stops with `UnicodeEncodeError` on letters such as č, š, ž.
+- For another background of the same rig, keep the same groups in the same order (see "Switching scenes").
+- Your own scene works the same way: give every fixture (light or emissive object, and the world if wanted) its own Cycles light group, then run steps 2 to 5 with `GROUPS` edited.
+
+### Outputs
+
+| Path | From | Content |
+|---|---|---|
+| `blender/temple.blend` | 1, 2 | the scene with the compositor |
+| `renders/passes/exr/lightpasses0001.exr` | 3 | multilayer EXR, half float, scene-linear: `<light group>` (denoised) and `raw_<light group>` per Cycles light group (e.g. `col_L1`, `raw_col_L1`), `combined`, `raw_combined` |
+| `renders/passes/png/<light group>.png` | 3, 4 | denoised passes, one per Cycles light group (e.g. `col_L1.png`), 16-bit sRGB, plus `combined.png` |
+| `renders/passes/scene.json`, `verify_report.json`, `contact_sheet.png`, `relight_test.png` | 4 | groups and files, check results, previews |
+| `renders/passes/temple.lpack` | 5 | the bundle for the plugin |
+
+`tools/perf_check.sh` needs `renders/passes/temple.lpack`, `exr/lightpasses0001.exr` and `png/combined.png`. On a fresh clone, run steps 1 to 5 first.
+
+### What is in a .lpack
+
+- The header lists the size, one `layer <name>` per pass (in `GROUPS` order, so the passes of a group are consecutive), and one `group <first> <count> <name>` per group. Format details in the next section and in `export_pack.py`.
+- Each pass is one Cycles light group at the render resolution. The plugin stretches it to the clip size with linear filtering, so render at the composition resolution for 1:1 pixels.
+- Limits checked when loading: at most 64 passes, width and height at most 8192, at most 3 GiB of passes. Groups beyond 8 are ignored (logged).
+- Memory: VRAM = passes x width x height x 4 bytes. 14 passes are 49 MB at 720p, ~111 MB at 1080p and ~443 MB at 4K. While switching scenes both are in VRAM. The file is the same size plus 4 KB. RAM: at most two passes during loading, nothing after.
+
+### Loading it in Arena
+
+1. Build and install the plugin (see "Build and install"), then restart Arena.
+2. Drag **P6 LightPassMixr** from the Sources onto a clip slot.
+3. In the clip's parameters, click `Scene` (the first row) and pick the `.lpack` (the file parameter is filtered to `.lpack`). Arena stores the absolute path in the composition, so a moved or renamed pack does not load until you pick it again.
+4. The first load lights passes as they reach the GPU (one per frame). The strips then show the group names and unused slots are hidden. Without a scene all 8 slots show static names (`G1 Dimmer`, ...).
+
+The plugin writes to Arena's log, `~/Library/Logs/Resolume Arena/Resolume Arena log.txt`, in lines starting with `FFGL: Planet6 LightPassMixer:`:
+
+| Log | Meaning |
+|---|---|
+| `ready 14 passes 1280x720, VRAM 49 MB (shared by 1 instance(s))` | loaded |
+| `cannot load <path>: cannot open file` | missing file, moved, or the disk is not mounted |
+| `cannot load <path>: cannot read header`, `not an LPK1 file`, `unsupported format ...`, `header without end`, `bad resolution`, `bad layer size or data offset`, `header lists ... but declares ...`, `group out of range: ...`, `groups overlap: ...` | not a valid pack; export again |
+| `cannot load <path>: too many layers (max 64)`, `scene too large (max 3 GiB of passes)` | pack over the limits |
+| `cannot load <path>: file is truncated` | interrupted copy or export |
+| `cannot load <path>: not enough GPU memory for this scene`, `texture allocation failed` | the GPU cannot hold it |
+| `cannot load <path>: read error ...` | the disk failed during loading |
+| `scene has more than 8 groups, extra groups are ignored`; `k of n passes in <path> are in no usable group and stay dark`; `<path> has no light groups, nothing can be lit` | group table problems; fix `GROUPS` and export again |
+| `loading <path> made no progress for 10 s (k of n passes on the GPU)`, with `, keeping the current scene` at the end when a scene is already playing | a stuck disk or network share |
+| `group N is now '<new>' (was '<old>'), check the group order in the export` | a new scene with the same group layout but another name at that slot; the levels carry over, so check the `GROUPS` order |
+
+On a failed load a running clip keeps its current scene (`(keeping the current scene)` at the end of the line). After fixing the file, pick the same path again: it reloads when the last load failed or the file is newer.
 
 ## .lpack format (v1)
 
@@ -74,7 +164,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 
 - One process-wide clock follows Arena's `SetBeatInfo`, so every instance and every look clip is phase-locked.
 - The clock checks the BPM, and if barPhase stays frozen for more than 1 s it counts time from BPM instead. In that free-run mode it counts the whole elapsed time (also across Arena stalls, capped at 10 s), so chases stay on the tempo grid.
-- Every clock mode change is logged once per process: "clock follows the host bar phase", or "FX free-run at N BPM" with the reason: the host bar phase stopped moving (transport stopped?), the host sent an invalid bar phase or an invalid BPM, or no instance receives beat info from the host (never, or the instance that did was removed).
+- Every clock mode change is logged once per process: "clock follows the host bar phase", or "FX free-run at N BPM" with the reason: the host bar phase stopped moving (transport stopped?), the host sent an invalid bar phase or an invalid BPM, or no rendering instance receives beat info from the host (never, or the instance that did was removed or is bypassed while another instance renders). In that last case, and after an invalid BPM, the free-run uses the last valid BPM the host sent ("last host BPM" in the no-host line). Only if the host never sent a valid one does it use the instance's own BPM ("host never sent a valid BPM") or, for an invalid BPM, the corrected one (120, or clamped to 1..999).
   - Following the host phase is logged at once. A free-run mode is logged after it has lasted 1 s, so a stopped transport shows up in the log about 2 s after the stop (1 s to detect the frozen phase, then 1 s).
 
 ### Looks
@@ -153,8 +243,11 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 ## Build and install
 
 ```sh
+git submodule update --init ffgl/sdk    # FFGL SDK (once, after cloning)
 cmake -S ffgl/LightPassMixer -B ffgl/LightPassMixer/build -DCMAKE_BUILD_TYPE=Release
 tools/install_plugin.sh     # universal arm64 + x86_64, ad-hoc signed, into ~/Documents/Resolume/Extra Effects
 ```
 
-Restart Arena after installing.
+- `install_plugin.sh` builds the `LightPassMixer` target in the existing build directory (configure it once with the `cmake -S` line), signs `Planet6 LightPassMixer.bundle`, replaces any older copy in `~/Documents/Resolume/Extra Effects` and prints its architectures.
+- Restart Arena after installing; it reads plugins at startup.
+- `tools/perf_check.sh` builds into the same directory (also the Debug bundle and `lpm_harness`); it needs the pack from "Making a light-pass bundle".

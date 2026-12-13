@@ -1,17 +1,41 @@
+# V repozitoriju je samo, kar potrebuje plugin: izvorna koda, harness, SDK, orodja in hooki,
+# skripte blender/*.py (dokumentirana pot do .lpack) in dokumentacija (ffgl/LightPassMixer/README.md).
+# Uporabniski material (Blender scene, renderji, paketi) ostane samo na disku.
+
 # build in zacasni rezultati
 ffgl/LightPassMixer/build/
+build/
 .perf/
 compile_commands.json
+.cache/
 __pycache__/
 *.pyc
-*.blend1
-.DS_Store
+
+# Blender scene in varnostne kopije (temple.blend ponovno zgradi blender/build_scene.py)
+*.blend
+*.blend[0-9]
+*.blend[0-9][0-9]
 
 # renderji in paketi (veliki, ponovno zgradljivi z blender/*.py)
 renders/
+*.lpack
+*.lpack.tmp
+*.exr
+
+# zapiski za nacrtovanje (niso dokumentacija plugina)
+/PLAN.md
+/docs/
 
 # lokalne nastavitve Claude Code
 .claude/settings.local.json
 
-# indeks clangd
-.cache/
+# OS in urejevalniki
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
