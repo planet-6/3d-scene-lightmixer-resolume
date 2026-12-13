@@ -111,6 +111,23 @@ void main()
 }
 )GLSL";
 
+// Enaka kopija, samo med nalaganjem scene po pasovih (warmTex): uWarm se nikoli ne vzorci (uWarmOn je
+// vedno 0), je samo zato, da izris uporablja teksturo scene, ki se nalaga, in jo gonilnik ustvari ze
+// ob prvem pasu (glej warmTex v ProcessOpenGL). Slika je enaka kot pri kCopyFragmentShader.
+static const char* kCopyWarmFragmentShader = R"GLSL(#version 410 core
+uniform sampler2D uCache;
+uniform sampler2DArray uWarm;
+uniform int uWarmOn;
+uniform ivec2 uOffset;
+out vec4 fragColor;
+void main()
+{
+	fragColor = texelFetch( uCache, ivec2( gl_FragCoord.xy ) - uOffset, 0 );
+	if( uWarmOn != 0 )
+		fragColor.a = texelFetch( uWarm, ivec3( 0 ), 0 ).r;
+}
+)GLSL";
+
 static GLuint CompileStage( GLenum type, const char* src )
 {
 	GLuint s = glCreateShader( type );
@@ -354,7 +371,8 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 
 	program     = LinkProgram( kVertexShader, kFragmentShader );
 	copyProgram = LinkProgram( kVertexShader, kCopyFragmentShader );
-	if( !program || !copyProgram )
+	copyWarmProgram = LinkProgram( kVertexShader, kCopyWarmFragmentShader );
+	if( !program || !copyProgram || !copyWarmProgram )
 	{
 		FFGLLog::LogToHost( !program ? "Planet6 LightPassMixer: InitGL failed (mix shader), the instance is not created"
 									 : "Planet6 LightPassMixer: InitGL failed (cache copy shader), the instance is not created" );
@@ -364,6 +382,11 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 	locCopyOffset = glGetUniformLocation( copyProgram, "uOffset" );
 	glUseProgram( copyProgram );
 	glUniform1i( glGetUniformLocation( copyProgram, "uCache" ), 0 );
+	locCopyWarmOffset = glGetUniformLocation( copyWarmProgram, "uOffset" );
+	glUseProgram( copyWarmProgram );
+	glUniform1i( glGetUniformLocation( copyWarmProgram, "uCache" ), 0 );
+	glUniform1i( glGetUniformLocation( copyWarmProgram, "uWarm" ), 1 );
+	glUniform1i( glGetUniformLocation( copyWarmProgram, "uWarmOn" ), 0 );
 	glUseProgram( 0 );
 
 	// Lokacije uniformov enkrat, ne v vsakem frame-u
@@ -415,13 +438,15 @@ FFResult LightPassMixer::DeInitGL()
 		glDeleteProgram( program );
 	if( copyProgram )
 		glDeleteProgram( copyProgram );
+	if( copyWarmProgram )
+		glDeleteProgram( copyWarmProgram );
 	if( vao )
 		glDeleteVertexArrays( 1, &vao );
 	if( cacheFbo )
 		glDeleteFramebuffers( 1, &cacheFbo );
 	if( cacheTex )
 		glDeleteTextures( 1, &cacheTex );
-	program = copyProgram = vao = cacheFbo = cacheTex = 0;
+	program = copyProgram = copyWarmProgram = vao = cacheFbo = cacheTex = 0;
 	cacheW = cacheH = 0;
 	cacheFailW = cacheFailH = 0;
 	cacheValid      = false;
@@ -968,7 +993,18 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	if( clockMode >= 0 )
 		ReportClockMode( clockMode, clockBpm, rawBpm, rawPhase );// hladno: samo ob spremembi nacina ure
 	const int uploaded  = scene ? scene->uploaded.load( std::memory_order_relaxed ) : 0;
-	const GLuint tex    = scene ? scene->tex : 0;
+	// Scene po pasovih (sloj nad 8 MiB, npr. 1920x1200, 2K DCI, 4K): teksturo vezemo sele, ko je na GPU vsaj en sloj, prej nima
+	// pomnilnika in Applov gonilnik bi jo ob izrisu nadomestil z "zero texture" (prvi frame nalaganja
+	// 4K scene ~10 ms zastoja). Brez sloja se itak nic ne vzorci (count 0), slika je enaka. Sloji do 8 MiB (do 1080p)
+	// ostane kot prej (takoj vezana): sicer gonilnik obcasno poveca svoj bazen za ~2.3 MB.
+	const GLuint tex    = scene && ( uploaded > 0 || !scene->banded ) ? scene->tex : 0;
+	// Tekstura scene, ki se nalaga (nova scena ali prvo nalaganje pred prvim celim slojem): ko je na
+	// GPU prvi pas, jo vezemo na enoto 1, ki je izris ne vzorci. Applov GL na Metalu teksturo ustvari
+	// sele ob prvem izrisu, ki jo uporablja, in takrat prenese vse ze nalozene pasove (4K scena:
+	// 20-60 ms zastoja). Tako se to zgodi ob prvem pasu, med nalaganjem, ne ob menjavi scene.
+	// Samo scene po pasovih; sloj do 8 MiB gre na GPU v enem klicu, kot prej.
+	const lpm::SharedScene* loading = nextScene ? nextScene : ( scene && uploaded == 0 ? scene : nullptr );
+	warmTex = loading && loading->banded && loading->uploadedChunks.load( std::memory_order_relaxed ) > 0 ? loading->tex : 0;
 	const int count     = BuildLights( dt, uploaded );
 	int prevCount       = 0;
 	if( prevScene )
@@ -983,8 +1019,12 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	const int soft     = V( OutId( O_TONEMAP ) ) > 0.5f ? 1 : 0;
 	const float dither = V( OutId( O_DITHER ) ) > 0.5f ? 1.0f / 255.0f : 0.0f;
 
-	// med pretapljanjem se slika spreminja vsak frame: brez predpomnilnika
-	const bool same = !prevScene && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
+	// med pretapljanjem se slika spreminja vsak frame: brez predpomnilnika. Prav tako ne med prvim
+	// nalaganjem scene po pasovih, ko ni nobene prizgane luci na GPU (count 0: se noben cel sloj ali vse
+	// ugasnjene): ker taka tekstura ni vezana (zgoraj), bi bili ti frame-i "mirni" pogosteje kot prej
+	// in bi tudi dinamicen look po nakljucju casa diska zasedel predpomnilnik (4 B/piksel)
+	const bool loadingBlack = scene && scene->banded && !announcedReady && count == 0;
+	const bool same = !prevScene && !loadingBlack && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
 					  std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
 	if( !same )
 	{
@@ -1017,14 +1057,26 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 		cacheValid = true;
 	}
 	// Miren frame: samo kopija zadnje slike
-	glUseProgram( copyProgram );
-	glUniform2i( locCopyOffset, vx, vy );
-	glActiveTexture( GL_TEXTURE0 );
+	// (med nalaganjem scene po pasovih z vezano teksturo te scene na enoti 1, glej warmTex)
+	glUseProgram( warmTex ? copyWarmProgram : copyProgram );
+	glUniform2i( warmTex ? locCopyWarmOffset : locCopyOffset, vx, vy );
+	if( warmTex )
+	{
+		glActiveTexture( GL_TEXTURE1 );
+		glBindTexture( GL_TEXTURE_2D_ARRAY, warmTex );
+		glActiveTexture( GL_TEXTURE0 );
+	}
 	glBindTexture( GL_TEXTURE_2D, cacheTex );
 	glBindVertexArray( vao );
 	glDrawArrays( GL_TRIANGLES, 0, 3 );
 	glBindVertexArray( 0 );
 	glBindTexture( GL_TEXTURE_2D, 0 );
+	if( warmTex )
+	{
+		glActiveTexture( GL_TEXTURE1 );
+		glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+		glActiveTexture( GL_TEXTURE0 );
+	}
 	glUseProgram( 0 );
 	return FF_SUCCESS;
 }
@@ -1032,9 +1084,10 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 void LightPassMixer::DrawPasses( int count, int prevCount, int soft, float dither, float offX, float offY )
 {
 	glUseProgram( program );
-	// enota 1 ima vedno veljavno teksturo (gonilnik sicer opozarja), stara scena samo med pretapljanjem
+	// enota 1 ima vedno veljavno teksturo (gonilnik sicer opozarja): stara scena med pretapljanjem,
+	// sicer scena, ki se nalaga (warmTex, se ne vzorci), ali trenutna
 	glActiveTexture( GL_TEXTURE1 );
-	glBindTexture( GL_TEXTURE_2D_ARRAY, prevCount > 0 ? prevScene->tex : lastTex );
+	glBindTexture( GL_TEXTURE_2D_ARRAY, prevCount > 0 ? prevScene->tex : ( warmTex ? warmTex : lastTex ) );
 	glActiveTexture( GL_TEXTURE0 );
 	glBindTexture( GL_TEXTURE_2D_ARRAY, lastTex );
 	if( count > 0 )

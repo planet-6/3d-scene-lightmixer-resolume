@@ -15,6 +15,9 @@
 //        scenario 0: animirani efekti v vseh skupinah (najslabsi primer), 1: samo ena skupina,
 //        2: staticen look (vse prizgano, nic se ne spreminja)
 //        meri GPU in CPU cas na frame, nalaganje, ponovno nalaganje in pomnilnik
+//   lpm_harness loadbench <bundle> <lpackA> <lpackB> [W H dynamic fps]
+//        nalaganje in menjava scene pri danem fps (privzeto 60, kot Arena): najdaljsi frame (CPU + GPU, z glFinish)
+//        med prvim nalaganjem scene A, med menjavo na B (do konca pretapljanja) in poraba pomnilnika
 // Izpis: ena vrstica JSON na stdout.
 
 #import <Foundation/Foundation.h>
@@ -332,6 +335,9 @@ static void Frame( Plugin& pl, Target& t, float bpm )
 	g_simTime += 1.0 / 60.0;
 }
 
+// Najvecja poraba pomnilnika procesa med nalaganjem (vmesni medpomnilniki plugina in gonilnika)
+static double g_loadFootprintPeak = 0.0;
+
 // Nalaganje: frame-i do "ready", z merjenjem najdaljsega frame-a (upload na GPU)
 static bool LoadScene( Plugin& pl, Target& t, const char* lpack, int& frames, double& maxFrameMs, double& totalMs )
 {
@@ -347,6 +353,7 @@ static bool LoadScene( Plugin& pl, Target& t, const char* lpack, int& frames, do
 		glFlush();
 		double ms  = std::chrono::duration< double, std::milli >( Clock::now() - a ).count();
 		maxFrameMs = std::max( maxFrameMs, ms );
+		g_loadFootprintPeak = std::max( g_loadFootprintPeak, FootprintMB() );// izven merjenega casa
 		++frames;
 		if( !g_ready )
 			usleep( 1000 );// kot pri hostu: med frame-i je cas za delovno nit
@@ -1022,16 +1029,98 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"frame_ms\": %.4f, \"floor_frame_ms\": %.4f, \"frame_ratio\": %.3f, "
 			"\"thread_cpu_ms_p50\": %.4f, \"thread_cpu_ms_p95\": %.4f, "
 			"\"cpu_ms_mean\": %.4f, \"cpu_ms_p95\": %.4f, \"cpu_ms_max\": %.4f, \"fps_capacity\": %.0f, "
-			"\"load_frames\": %d, \"load_total_ms\": %.1f, \"load_frame_max_ms\": %.2f, "
+			"\"load_frames\": %d, \"load_total_ms\": %.1f, \"load_frame_max_ms\": %.2f, \"load_fp_peak_mb\": %.1f, "
 			"\"first_frame_ms\": %.1f, \"reloads\": %d, \"reload_frame_max_ms\": %.2f, \"scenario\": %d, "
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
 			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
 			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
-			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, firstFrameMs, reloads, reloadMaxMs,
+			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, g_loadFootprintPeak, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
 			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError() );
+	return 0;
+}
+
+// ---------------------------------------------------------------- loadbench (zastoji pri nalaganju)
+// Frame-i na 1/fps s (privzeto 60 fps, kot Arena), vsak z glFinish: cas frame-a vkljucuje delo gonilnika in GPU
+// (npr. ustvarjanje velike teksture), ki ga Arena placa v istem frame-u. Faze: prvo nalaganje A do
+// "ready", 60 mirnih frame-ov, menjava na B do "ready" in se 90 frame-ov (pretapljanje Scene Fade 1 s).
+static int LoadBench( const char* bundle, const char* packA, const char* packB, int w, int h, int dynamic, int fps )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	Plugin pl;
+	Target t;
+	if( !InitPlugin( pl, w, h ) )
+		return 2;
+	t.Create( w, h );
+	if( dynamic )
+	{
+		pl.SetF( "FX A Form", (float)lpm::FORM_WAVE );
+		for( int g = 0; g < 8; ++g )
+			pl.SetF( "G" + std::to_string( g + 1 ) + " FX A", 1.0f );
+	}
+	for( int i = 0; i < 10; ++i )
+		Frame( pl, t, 128.0f );
+	glFinish();
+	const double fpStart = FootprintMB();
+	struct Phase
+	{
+		double maxMs = 0, fpPeak = 0;
+		int frames   = 0;
+		std::vector< double > ms;
+	};
+	auto run = [ & ]( Phase& ph, int extra ) {
+		// do "ready" (najvec 2000 frame-ov), nato se extra frame-ov
+		int after = -1;
+		while( ph.frames < 2000 && ( after < 0 || after < extra ) )
+		{
+			auto a = Clock::now();
+			Frame( pl, t, 128.0f );
+			glFinish();
+			const double ms = std::chrono::duration< double, std::milli >( Clock::now() - a ).count();
+			ph.ms.push_back( ms );
+			ph.maxMs  = std::max( ph.maxMs, ms );
+			ph.fpPeak = std::max( ph.fpPeak, FootprintMB() );
+			++ph.frames;
+			if( after >= 0 )
+				++after;
+			else if( g_ready )
+				after = 0;
+			usleep( (useconds_t)std::max( 0.0, 1e6 / fps - ms * 1000.0 ) );
+		}
+		return after >= 0;
+	};
+	Phase load, idle, sw;
+	g_ready = false;
+	pl.SetText( "Scene", packA );
+	const bool okA = run( load, 0 );
+	const double fpLoaded = FootprintMB();
+	for( int i = 0; i < 60; ++i )
+	{
+		auto a = Clock::now();
+		Frame( pl, t, 128.0f );
+		glFinish();
+		const double ms = std::chrono::duration< double, std::milli >( Clock::now() - a ).count();
+		idle.ms.push_back( ms );
+		idle.maxMs = std::max( idle.maxMs, ms );
+		usleep( (useconds_t)std::max( 0.0, 1e6 / fps - ms * 1000.0 ) );
+	}
+	g_ready = false;
+	pl.SetText( "Scene", packB );
+	const bool okB = run( sw, 90 );
+	glFinish();
+	const double fpEnd = FootprintMB();
+	printf( "{\"mode\": \"loadbench\", \"width\": %d, \"height\": %d, \"dynamic\": %d, \"fps\": %d, \"ok\": %d, "
+			"\"load_frames\": %d, \"load_max_ms\": %.2f, \"load_p50_ms\": %.2f, \"idle_p50_ms\": %.2f, \"idle_max_ms\": %.2f, "
+			"\"switch_frames\": %d, \"switch_max_ms\": %.2f, \"switch_p50_ms\": %.2f, "
+			"\"fp_start_mb\": %.1f, \"fp_load_peak_mb\": %.1f, \"fp_loaded_mb\": %.1f, \"fp_switch_peak_mb\": %.1f, \"fp_end_mb\": %.1f, "
+			"\"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u}\n",
+			w, h, dynamic, fps, okA && okB ? 1 : 0, load.frames, load.maxMs, Pct( load.ms, 0.5 ), Pct( idle.ms, 0.5 ), idle.maxMs, sw.frames - 90,
+			sw.maxMs, Pct( sw.ms, 0.5 ), fpStart, load.fpPeak, fpLoaded, sw.fpPeak, fpEnd, g_processFails, FallbackLogs(),
+			FallbackFirstJson().c_str(), glGetError() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
 	return 0;
 }
 
@@ -1634,6 +1723,11 @@ int main( int argc, char** argv )
 				return 2;
 			int w = argc > 6 ? atoi( argv[ 5 ] ) : 1280, h = argc > 6 ? atoi( argv[ 6 ] ) : 720;
 			return Render( argv[ 2 ], argv[ 3 ], argv[ 4 ], w, h );
+		}
+		if( argc >= 5 && !strcmp( argv[ 1 ], "loadbench" ) )
+		{
+			int w = argc > 6 ? atoi( argv[ 5 ] ) : 1280, h = argc > 6 ? atoi( argv[ 6 ] ) : 720;
+			return LoadBench( argv[ 2 ], argv[ 3 ], argv[ 4 ], w, h, argc > 7 ? atoi( argv[ 7 ] ) : 0, argc > 8 ? std::max( 1, atoi( argv[ 8 ] ) ) : 60 );
 		}
 		if( argc >= 4 && !strcmp( argv[ 1 ], "lifecycle" ) )
 			return Lifecycle( argv[ 2 ], argv[ 3 ], argc > 4 ? atoi( argv[ 4 ] ) : 5 );

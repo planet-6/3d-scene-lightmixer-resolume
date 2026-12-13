@@ -8,6 +8,7 @@
 #include <FFGLSDK.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -28,7 +29,12 @@ struct SharedScene
 	int width    = 0;
 	int height   = 0;
 	int layers   = 0;
-	std::atomic< int > uploaded{ 0 };// koliko slojev je ze na GPU
+	std::atomic< int > uploaded{ 0 };// koliko slojev je ze v celoti na GPU (samo ti se risejo)
+	std::atomic< int > uploadedChunks{ 0 };// koliko kosov (pasov) je na GPU; pise samo Pump pod uploadMutex
+	bool banded = false;// sloj ima vec kot 8 MiB (npr. 1920x1200, 2K DCI, 4K): nalaganje po pasovih
+	// Skupen proracun nalaganja na frame za vse instance te scene (samo Pump pod uploadMutex)
+	std::chrono::steady_clock::time_point budgetStart;
+	double budgetSpentMs = 0.0;
 	std::vector< LpackGroup > groups;
 
 	LpackFile file;
@@ -52,7 +58,9 @@ public:
 	static void Release( SharedScene* scene );
 	// Podpis datoteke na disku (0, ce je ni). Hladno: en stat().
 	static uint64_t FileSignature( const std::string& path );
-	// Poslje najvec en sloj na GPU, ce je ze v pomnilniku. Vrne true, ko je scena v celoti nalozena.
+	// Poslje en kos (cel sloj do 8 MiB, npr. 1080p) ali vec pasov po 8 MB v ~4 ms na frame (vecji sloji; proracun si
+	// delijo vse instance scene), ce so ze v pomnilniku.
+	// Vrne true, ko je scena v celoti nalozena.
 	static bool Pump( SharedScene* scene );
 };
 

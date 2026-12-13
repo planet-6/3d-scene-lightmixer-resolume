@@ -79,14 +79,14 @@ The order matters: `verify_passes.py` writes the `scene.json` that `export_pack.
 - The header lists the size, one `layer <name>` per pass (in `GROUPS` order, so the passes of a group are consecutive), and one `group <first> <count> <name>` per group. Format details in the next section and in `export_pack.py`.
 - Each pass is one Cycles light group at the render resolution. The plugin stretches it to the clip size with linear filtering, so render at the composition resolution for 1:1 pixels.
 - Limits checked when loading: at most 64 passes, width and height at most 8192, at most 3 GiB of passes. Groups beyond 8 are ignored (logged).
-- Memory: VRAM = passes x width x height x 4 bytes. 14 passes are 49 MB at 720p, ~111 MB at 1080p and ~443 MB at 4K. While switching scenes both are in VRAM. The file is the same size plus 4 KB. RAM: at most two passes during loading, nothing after.
+- Memory: VRAM = passes x width x height x 4 bytes. 14 passes are 49 MB at 720p, ~111 MB at 1080p and ~443 MB at 4K. While switching scenes both are in VRAM. The file is the same size plus 4 KB. RAM during loading: two passes up to 1080p, above that four bands of at most 8 MB; nothing after.
 
 ### Loading it in Arena
 
 1. Build and install the plugin (see "Build and install"), then restart Arena.
 2. Drag **P6 LightPassMixr** from the Sources onto a clip slot.
 3. In the clip's parameters, click `Scene` (the first row) and pick the `.lpack` (the file parameter is filtered to `.lpack`). Arena stores the absolute path in the composition, so a moved or renamed pack does not load until you pick it again.
-4. The first load lights passes as they reach the GPU (one per frame). The strips then show the group names and unused slots are hidden. Without a scene all 8 slots show static names (`G1 Dimmer`, ...).
+4. The first load lights passes as they reach the GPU: one per frame up to 1080p; above that a pass goes up in bands of at most 8 MB, about 4 ms of bands per frame (usually two). The strips then show the group names and unused slots are hidden. Without a scene all 8 slots show static names (`G1 Dimmer`, ...).
 
 The plugin writes to Arena's log, `~/Library/Logs/Resolume Arena/Resolume Arena log.txt`, in lines starting with `FFGL: Planet6 LightPassMixer:`:
 
@@ -207,7 +207,12 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - The cost is memory bandwidth, about 0.03 ms per lit pass at 720p on an M3 Pro.
 - Output cache: if no light changed since the last frame, the plugin copies a cached RGB10_A2 image instead of re-reading the passes.
   - Static looks cost ~0.02 ms at 720p.
-- Loading: a worker thread reads layers with `pread` (1 MB chunks) into two alternating buffers, and the GL thread uploads one layer per frame, so there is no hitch and at most two layers in RAM (freed when the scene is on the GPU).
+  - Not in the black frames at the start of a banded first load (no lit pass on the GPU yet): they would otherwise allocate the cache (4 bytes per output pixel) depending on disk timing, even for a look that never stands still.
+- Loading: a worker thread reads the passes with `pread` (1 MB chunks) into alternating buffers, and the GL thread uploads them (freed when the scene is on the GPU).
+  - A band is a whole pass up to 8 MB (720p and 1080p: one pass per frame, two buffers, as before), else a strip of rows of at most 8 MB (4K: a quarter pass). Banded scenes use four buffers (32 MB) and upload bands until ~4 ms of the frame are spent (an 8 MB band costs ~1.5-2 ms, so usually two per frame). The budget is per scene: several clips loading the same scene share it. A 14-pass 4K scene (56 bands) takes ~30 frames, so the load time still scales with the frame rate: ~0.5 s at 60 fps, ~1 s at 30 fps, ~3 s at 10 fps.
+  - Why not whole 4K passes: Apple's GL driver sends a large `glTexSubImage3D` (33 MB) through its own staging pool, which stays allocated. With bands a 4K scene uses ~120 MB less memory after loading and at the peak of a scene switch at 60 fps (lpm_harness `loadbench`, 13. 12. 2026: 479 instead of 602 MB, 917 instead of 1040 MB), ~180-320 MB less with fast frames (`bench`), and the read buffers shrink from 2 x 33 MB to 4 x 8 MB. Whole passes loaded a 14-pass 4K scene in 15 frames (0.25 s at 60 fps), bands take ~30.
+  - Only banded scenes (more than 8 MiB per pass, e.g. 1920x1200, 2048x1080 or 4K) bind their texture late and use the warm binding below (with a separate copy shader); with passes up to 8 MiB (1080p and below) the texture is bound from the first frame and the GL calls are exactly as before.
+  - Apple's GL on Metal creates the GPU texture only at the first draw that uses it, and then copies every band uploaded so far (a 4K scene: 20-60 ms if that is the first frame of a new scene). So the scene that is loading is bound, unsampled, to texture unit 1 from its first band on (`warmTex`), and the one-time creation (~13-20 ms at 4K, as with whole passes) happens during loading, not at the switch. Not covered: a scene that finishes loading during a running Scene Fade (unit 1 then holds the old scene).
   - No mmap: a disk error or a file that shrinks during loading (unplugged drive, dropped network share) becomes a load error ("read error", the current scene stays) instead of a SIGBUS that would kill Arena.
   - The header is bounds-checked in 64 bits (`data_offset` must lie inside the file), so a damaged pack cannot cause an out-of-bounds read.
 - The output cache checks its framebuffer once per size; if allocation fails (e.g. low VRAM at a large output) the plugin draws every frame instead.
@@ -236,6 +241,8 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
     - `fx_cpu_us_64_fixtures` is the plugin logic for 64 fixtures without GL. It is deterministic, about 4-5 µs.
     - `thread_cpu_ms_p50` is the thread CPU time per frame (plugin + Apple GL driver, about 0.06 ms), measured in a paced loop so that driver back-pressure does not count.
 - `ffgl/harness/lpm_harness.mm` is a headless FFGL host (CGL, OpenGL 4.1 Core) that loads the bundle through `plugMain`, as Arena does.
+  - `lpm_harness loadbench <bundle> <packA> <packB> [W H dynamic fps]` paces frames at 60 fps (like Arena) or the given fps, finishes every frame with `glFinish` and reports the longest frame of the first load and of a scene switch, plus the memory footprint. `bench` also reports `load_fp_peak_mb`.
+  - Large test packs: `tools/upscale_pack.py` scales a pack up (e.g. `temple.lpack` to a synthetic 3840x2160 `temple_4k.lpack`, bilinear plus slight grain) with Blender's Python, which has numpy.
 - Claude Code hooks (`.claude/settings.json`):
   - After each edit, `tools/hooks/post_edit.sh` runs the lint.
   - On stop, `tools/hooks/stop_perf.sh` runs `perf_check.sh` if plugin code changed.

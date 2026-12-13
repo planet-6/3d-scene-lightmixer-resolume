@@ -167,8 +167,13 @@ bool LpackFile::Open( const std::string& path, int maxLayers, std::string& error
 		Close();
 		return false;
 	}
-	for( std::vector< char >& s : slots )
-		s.resize( info.layerBytes );
+	// Kosi: cel sloj, ce ni vecji od kBandBytes, sicer pasovi po bandRows vrstic (vrstica <= 32 KB)
+	const size_t rowBytes = (size_t)info.width * 4;
+	bandRows              = (int)std::min( (size_t)info.height, std::max( (size_t)1, kBandBytes / rowBytes ) );
+	bandsPerLayer         = ( info.height + bandRows - 1 ) / bandRows;
+	slotCount = bandsPerLayer > 1 ? kMaxSlots : 2;
+	for( int i = 0; i < slotCount; ++i )
+		slots[ i ].resize( (size_t)bandRows * rowBytes );
 	::fcntl( fd, F_RDAHEAD, 1 );// zaporedno branje: jedro bere naprej
 
 	cancel.store( false );
@@ -179,27 +184,33 @@ bool LpackFile::Open( const std::string& path, int maxLayers, std::string& error
 	return true;
 }
 
-// Delovna nit: sloj i gre v medpomnilnik i % kSlots, ko ga GL nit sprosti. Beremo po 1 MB,
-// da Close (cancel + join) na pocasnem disku ne caka na cel sloj.
+// Delovna nit: kos c gre v medpomnilnik c % slotCount, ko ga GL nit sprosti. Beremo po 1 MB,
+// da Close (cancel + join) na pocasnem disku ne caka na cel kos.
 void LpackFile::Prefetch()
 {
-	const size_t kChunk = (size_t)1 << 20;
-	for( size_t i = 0; i < info.layers.size(); ++i )
+	const size_t kChunk   = (size_t)1 << 20;
+	const size_t rowBytes = (size_t)info.width * 4;
+	const int chunks      = (int)info.layers.size() * bandsPerLayer;
+	for( int c = 0; c < chunks; ++c )
 	{
-		while( (int)i - consumed.load( std::memory_order_acquire ) >= kSlots )
+		while( c - consumed.load( std::memory_order_acquire ) >= slotCount )
 		{
 			if( cancel.load( std::memory_order_relaxed ) )
 				return;
 			::usleep( 1000 );
 		}
-		char* dst        = slots[ i % kSlots ].data();
-		const off_t base = (off_t)( info.dataOffset + i * info.layerBytes );
+		const int layer    = c / bandsPerLayer;
+		const int y0       = ( c % bandsPerLayer ) * bandRows;
+		const size_t bytes = (size_t)std::min( bandRows, info.height - y0 ) * rowBytes;
+		char* dst          = slots[ c % slotCount ].data();
+		// vrstice v datoteki so od spodaj navzgor, kot v teksturi: pas je zaporeden del sloja
+		const off_t base = (off_t)( info.dataOffset + (size_t)layer * info.layerBytes + (size_t)y0 * rowBytes );
 		size_t done      = 0;
-		while( done < info.layerBytes )
+		while( done < bytes )
 		{
 			if( cancel.load( std::memory_order_relaxed ) )
 				return;
-			const ssize_t got = ::pread( fd, dst + done, std::min( kChunk, info.layerBytes - done ), base + (off_t)done );
+			const ssize_t got = ::pread( fd, dst + done, std::min( kChunk, bytes - done ), base + (off_t)done );
 			if( got < 0 && errno == EINTR )
 				continue;
 			if( got <= 0 )
@@ -209,13 +220,13 @@ void LpackFile::Prefetch()
 			}
 			done += (size_t)got;
 		}
-		ready.store( (int)i + 1, std::memory_order_release );
+		ready.store( c + 1, std::memory_order_release );
 	}
 }
 
-const void* LpackFile::LayerData( int layer ) const
+const void* LpackFile::ChunkData( int chunk ) const
 {
-	return slots[ layer % kSlots ].data();
+	return slots[ chunk % slotCount ].data();
 }
 
 void LpackFile::Close()

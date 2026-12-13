@@ -153,7 +153,7 @@ private:
 	void AddToggleParam( unsigned int index, const char* name, bool def, const char* group );
 	void AddRgbParam( unsigned int first, const char* name, float r, float g, float b, const char* group );
 	void BeginLoad();      // hladno: ob menjavi scene
-	void PumpScene();      // toplo: med nalaganjem najvec en sloj na frame
+	void PumpScene();      // toplo: med nalaganjem en sloj (do 8 MiB) ali ~4 ms pasov na frame
 	void EndSceneFade();   // hladno: konec pretapljanja, stara scena gre iz VRAM
 	int BuildPrevLights( double dt, int count );// toplo: luci stare scene med pretapljanjem
 	bool TakeGroups( const lpm::SharedScene* s );// hladno: skupine nove scene; true = enaka postavitev
@@ -219,6 +219,7 @@ private:
 	int lastSoft     = -1;
 	float lastDither = -1.0f;
 	GLuint lastTex   = 0;
+	GLuint warmTex   = 0;// tekstura scene, ki se nalaga: vezana na enoto 1, a nevzorcena (ProcessOpenGL)
 	GLuint cacheFbo  = 0;
 	GLuint cacheTex  = 0;
 	int cacheW       = 0;
@@ -230,6 +231,7 @@ private:
 	// GL viri
 	GLuint program      = 0;
 	GLuint copyProgram  = 0;
+	GLuint copyWarmProgram = 0;// kopija z nevzorceno teksturo scene, ki se nalaga (warmTex)
 	GLuint vao          = 0;
 	GLint locLights     = -1;
 	GLint locPrevLights = -1;
@@ -239,4 +241,5 @@ private:
 	GLint locDither     = -1;
 	GLint locFragOffset = -1;
 	GLint locCopyOffset = -1;
+	GLint locCopyWarmOffset = -1;
 };

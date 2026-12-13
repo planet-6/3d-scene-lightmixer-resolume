@@ -2,6 +2,8 @@
 
 #include <OpenGL/OpenGL.h>
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
 #include <sys/stat.h>
 
@@ -63,6 +65,7 @@ SharedScene* SceneCache::Acquire( const std::string& path, int maxLayers, std::s
 	s->height             = info.height;
 	s->layers             = (int)info.layers.size();
 	s->groups             = info.groups;
+	s->banded             = s->file.BandsPerLayer() > 1;
 
 	// Ena tekstura za vse passe; prostor rezerviramo enkrat (immutable storage),
 	// podatke posiljamo po slojih, da noben frame ne zastane
@@ -118,19 +121,87 @@ bool SceneCache::Pump( SharedScene* scene )
 		return false;// druga instanca ravno nalaga, ne cakamo
 	if( scene->Ready() )
 		return true;
-	const int hold = g_testHoldLayers.load( std::memory_order_relaxed );
-	if( scene->file.Failed() || scene->uploaded >= scene->file.LayersReady() || ( hold >= 0 && scene->uploaded >= hold ) )
-		return false;// sloj se ni prebran (disk) ali branje ni uspelo (klicatelj preveri Failed)
-	glBindTexture( GL_TEXTURE_2D_ARRAY, scene->tex );
-	glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
-	glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, scene->uploaded, scene->width, scene->height, 1, GL_RGB,
-					 GL_UNSIGNED_INT_5_9_9_9_REV, scene->file.LayerData( scene->uploaded ) );
-	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
-	++scene->uploaded;
-	scene->file.Consumed( scene->uploaded );// GL je podatke ze kopiral: medpomnilnik je prost
+	const int hold  = g_testHoldLayers.load( std::memory_order_relaxed );
+	const int bands = scene->file.BandsPerLayer();
+	// Sloj do 8 MiB (npr. 1080p; cel sloj je en kos): en kos na frame, kot prej. Pri vecjih slojih vec pasov po 8 MB,
+	// dokler ne porabimo ~kBudgetMs na frame (obicajno 2 pasova): 4K scena (56 pasov) je tako na GPU v
+	// ~30 frame-ih (0.5 s pri 60 fps, 1 s pri 30 fps, 3 s pri 10 fps), frame pa ne zastane bolj kot pri
+	// enem velikem klicu. Proracun velja za sceno: klici v razmiku pod kFrameMs (vec instanc iste scene
+	// v istem frame-u) si ga delijo.
+	const double kBudgetMs = 4.0;
+	const double kFrameMs  = 10.0;
+	const auto t0          = std::chrono::steady_clock::now();
+	if( std::chrono::duration< double, std::milli >( t0 - scene->budgetStart ).count() > kFrameMs )
+	{
+		scene->budgetStart   = t0;
+		scene->budgetSpentMs = 0.0;
+	}
+	const double spentBefore = scene->budgetSpentMs;
+	double lastMs            = 0.0;
+	bool stateSaved        = false;
+	GLint unpackBuffer = 0, rowLength = 0, skipRows = 0, skipPixels = 0, skipImages = 0, imageHeight = 0, alignment = 4;
+	for( ;; )
+	{
+		const int chunk = scene->uploadedChunks.load( std::memory_order_relaxed );
+		if( scene->file.Failed() || chunk >= scene->file.ChunksReady() || ( hold >= 0 && scene->uploaded >= hold ) )
+			break;// kos se ni prebran (disk) ali branje ni uspelo (klicatelj preveri Failed)
+		const double spent = spentBefore + std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - t0 ).count();
+		if( bands > 1 && ( stateSaved ? spent + lastMs > kBudgetMs : spent >= kBudgetMs ) )
+			break;// proracun tega frame-a je porabljen (tudi ce ga je porabila druga instanca)
+		if( stateSaved && bands == 1 )
+			break;
+		if( !stateSaved )
+		{
+			// Pasovi so odvisni od stanja razpakiranja: hostove vrednosti shranimo in na koncu vrnemo
+			// (hladna pot, samo med nalaganjem)
+			glGetIntegerv( GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer );
+			glGetIntegerv( GL_UNPACK_ROW_LENGTH, &rowLength );
+			glGetIntegerv( GL_UNPACK_SKIP_ROWS, &skipRows );
+			glGetIntegerv( GL_UNPACK_SKIP_PIXELS, &skipPixels );
+			glGetIntegerv( GL_UNPACK_SKIP_IMAGES, &skipImages );
+			glGetIntegerv( GL_UNPACK_IMAGE_HEIGHT, &imageHeight );
+			glGetIntegerv( GL_UNPACK_ALIGNMENT, &alignment );
+			glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+			glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+			glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
+			glPixelStorei( GL_UNPACK_SKIP_PIXELS, 0 );
+			glPixelStorei( GL_UNPACK_SKIP_IMAGES, 0 );
+			glPixelStorei( GL_UNPACK_IMAGE_HEIGHT, 0 );
+			glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+			glBindTexture( GL_TEXTURE_2D_ARRAY, scene->tex );
+			stateSaved = true;
+		}
+		// Kos je pas vrstic enega sloja: sloj se steje (in risi) sele, ko je na GPU njegov zadnji pas
+		const int layer = chunk / bands;
+		const int band  = chunk % bands;
+		const int y0    = band * scene->file.BandRows();
+		const int rows  = std::min( scene->file.BandRows(), scene->height - y0 );
+		const auto c0   = std::chrono::steady_clock::now();
+		glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, y0, layer, scene->width, rows, 1, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV,
+						 scene->file.ChunkData( chunk ) );
+		lastMs = std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - c0 ).count();
+		scene->uploadedChunks.store( chunk + 1, std::memory_order_relaxed );
+		scene->file.Consumed( chunk + 1 );// GL je podatke ze kopiral: medpomnilnik je prost
+		if( band == bands - 1 )
+			++scene->uploaded;
+		if( scene->Ready() )
+			break;
+	}
+	scene->budgetSpentMs = spentBefore + std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - t0 ).count();
+	if( stateSaved )
+	{
+		glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, alignment );
+		glPixelStorei( GL_UNPACK_IMAGE_HEIGHT, imageHeight );
+		glPixelStorei( GL_UNPACK_SKIP_IMAGES, skipImages );
+		glPixelStorei( GL_UNPACK_SKIP_PIXELS, skipPixels );
+		glPixelStorei( GL_UNPACK_SKIP_ROWS, skipRows );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, rowLength );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, (GLuint)unpackBuffer );
+	}
 	if( scene->Ready() )
 	{
-		scene->file.Close();// vse je na GPU: datoteko zapremo, medpomnilnika sprostimo
+		scene->file.Close();// vse je na GPU: datoteko zapremo, medpomnilnike sprostimo
 		return true;
 	}
 	return false;
