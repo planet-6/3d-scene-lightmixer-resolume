@@ -256,9 +256,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - `lpm_harness twopass <bundle> <lpack> [lpackB|-] [nohoststate]` (lpackB: the same pack under another path, for the Scene Fade case) checks two-pass mixing through the test hooks `LpmTestSetTwoPass` (auto / never / always) and `LpmTestTwoPassCounters` (two-pass draws, bytes of two-pass textures).
   - `lpm_harness loadbench <bundle> <packA> <packB> [W H dynamic fps]` paces frames at 60 fps (like Arena) or the given fps, finishes every frame with `glFinish` and reports the longest frame of the first load and of a scene switch, plus the memory footprint. `bench` also reports `load_fp_peak_mb`.
   - Large test packs: `tools/upscale_pack.py` scales a pack up (e.g. `temple.lpack` to a synthetic 3840x2160 `temple_4k.lpack`, bilinear plus slight grain) with Blender's Python, which has numpy.
-- Claude Code hooks (`.claude/settings.json`):
-  - After each edit, `tools/hooks/post_edit.sh` runs the lint.
-  - On stop, `tools/hooks/stop_perf.sh` runs `perf_check.sh` if plugin code changed.
+- `tools/hooks/post_edit.sh` (lint after an edit) and `tools/hooks/stop_perf.sh` (full `perf_check.sh` if plugin code changed) can be wired into an editor or agent as hooks.
 
 ## Build and install
 
