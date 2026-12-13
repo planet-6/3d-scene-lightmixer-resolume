@@ -5,7 +5,9 @@
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "")
-project(LightPassMixer LANGUAGES C CXX OBJCXX)
+# Razlicica plugina: en vir za Info.plist (CFBundleShortVersionString, CFBundleVersion) in za
+# tools/make_release.sh, ki preveri, da se ujema z oznako izdaje.
+project(LightPassMixer VERSION 4.1.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +36,8 @@ set_target_properties(LightPassMixer PROPERTIES
   BUNDLE TRUE
   BUNDLE_EXTENSION bundle
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
+  MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
+  MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
 )
 
 # Testni host: nalozi bundle prek plugMain v nevidnem OpenGL 4.1 kontekstu,
@@ -64,4 +68,6 @@ set_target_properties(LightPassMixerDebug PROPERTIES
   BUNDLE_EXTENSION bundle
   OSX_ARCHITECTURES "arm64"
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
+  MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
+  MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
 )

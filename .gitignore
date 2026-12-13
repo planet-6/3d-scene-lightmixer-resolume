@@ -3,9 +3,11 @@
 # (ffgl/LightPassMixer/README.md).
 # Uporabniski material (Blender scene, renderji, paketi) ostane samo na disku.
 
-# build in zacasni rezultati
+# build in zacasni rezultati (build-release/ in dist/ naredi tools/make_release.sh)
 ffgl/LightPassMixer/build/
 build/
+build-release/
+dist/
 .perf/
 compile_commands.json
 .cache/
@@ -30,8 +32,6 @@ renders/
 # lokalne nastavitve Claude Code in njegovi hooki za perf gate (samo lokalno)
 .claude/
 tools/hooks/
-# lokalno orodje za sinteticne velike testne pakete (ni za uporabnike)
-tools/upscale_pack.py
 
 # OS in urejevalniki
 .DS_Store

@@ -8,6 +8,24 @@ You get Cycles-quality light (global illumination, haze, reflections) and the co
 - Platform: macOS (Apple Silicon and Intel, universal bundle), Resolume Arena, Blender 5.x with Cycles (tested 5.2.1)
 - Detailed manual: [`ffgl/LightPassMixer/README.md`](ffgl/LightPassMixer/README.md)
 
+## Download and use
+
+1. Download `Planet6-LightPassMixer-<version>-macOS.zip` from [the latest release](https://github.com/planet-6/3d-scene-lightmixer-resolume/releases/latest) and unzip it.
+2. Quit Resolume Arena, then double-click `Install.command` in the unzipped folder. It copies the plugin into `~/Documents/Resolume Arena/Extra Effects` (Arena's default plugin folder), moves an older copy to the Trash (or to `~/Documents/Resolume Arena/Replaced Plugins` if macOS refuses), warns about copies of the plugin in other folders Arena scans, removes the download quarantine and checks the signature. If macOS refuses to open it ("not from an identified developer"), allow it in System Settings > Privacy & Security > Open Anyway (macOS 15 and newer), or right-click it > Open on older macOS.
+3. Start Arena and find **P6 LightPassMixr** in the Sources.
+
+Manual install instead of step 2:
+
+```sh
+mkdir -p "$HOME/Documents/Resolume Arena/Extra Effects"
+cp -R "Planet6 LightPassMixer.bundle" "$HOME/Documents/Resolume Arena/Extra Effects/"
+xattr -dr com.apple.quarantine "$HOME/Documents/Resolume Arena/Extra Effects/Planet6 LightPassMixer.bundle"
+```
+
+The bundle is ad-hoc signed, not notarized by Apple, so macOS blocks it until the quarantine flag is removed. If you keep plugins in another folder, add it in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. `INSTALL.txt` in the zip also covers updating and uninstalling.
+
+The zip also holds the three Blender scripts, this README and the detailed manual as `MANUAL.md`. To make a scene for the plugin, see [Make a scene (.lpack)](#make-a-scene-lpack).
+
 ## How it works
 
 ```
@@ -31,20 +49,11 @@ A pass is the light of one light group on the whole scene. Because light adds up
 - Looks are clips of the same `.lpack`: the scene is shared in VRAM, so 20 looks cost one scene
 - Loud fallbacks: every problem (missing file, bad pack, low VRAM, lost beat info) is written once to Arena's log
 
-## Quick start
+## Make a scene (.lpack)
 
-### 1. Build and install the plugin
+The scripts are in `blender/` (in the repository and in the release zip). Run the commands from the folder that contains `blender/`.
 
-```sh
-git clone --recursive https://github.com/planet-6/3d-scene-lightmixer-resolume.git
-cd 3d-scene-lightmixer-resolume
-cmake -S ffgl/LightPassMixer -B ffgl/LightPassMixer/build -DCMAKE_BUILD_TYPE=Release
-tools/install_plugin.sh     # into ~/Documents/Resolume/Extra Effects
-```
-
-Restart Arena after installing.
-
-### 2. Prepare your Blender scene
+### 1. Prepare your Blender scene
 
 The scripts only add what the bundle needs. You set up the rest yourself:
 
@@ -53,7 +62,7 @@ The scripts only add what the bundle needs. You set up the rest yourself:
 - Optional: `<scene>.groups.json` next to the `.blend` to group light groups into strips, for example `{"Columns": ["col_L1", "col_L2"], "Statue": ["statue"]}`
 - Clamping off, GPU (Metal) in Blender's preferences, and save the `.blend`
 
-### 3. Render and export the bundle
+### 2. Render and export the bundle
 
 ```sh
 B=/Applications/Blender.app/Contents/MacOS/Blender
@@ -65,7 +74,7 @@ $B -b --python-exit-code 1 scene.blend --python blender/export_pack.py
 
 The result is `lightpass/scene.lpack` next to your `.blend`. If something in the scene cannot work (a light without a group, a resolution over 8192, too many passes), a script stops with a clear message and leaves the file unchanged.
 
-### 4. Play it in Arena
+### 3. Play it in Arena
 
 Drag **P6 LightPassMixr** from the Sources onto a clip, click `Scene` and pick the `.lpack`. The strips take the group names from the scene.
 
@@ -85,7 +94,21 @@ Measured on an M3 Pro with wall-clock timing (14 passes):
 
 Render the pack at the composition resolution: a 4K pack in a 1080p composition still reads every 4K pixel.
 
-## Repository layout
+## Build from source and develop
+
+```sh
+git clone --recursive https://github.com/planet-6/3d-scene-lightmixer-resolume.git
+cd 3d-scene-lightmixer-resolume
+cmake -S ffgl/LightPassMixer -B ffgl/LightPassMixer/build -DCMAKE_BUILD_TYPE=Release
+tools/install_plugin.sh     # build, ad-hoc sign, copy into the dev folder ~/Documents/Resolume/Extra Effects
+```
+
+`install_plugin.sh` installs into the developer folder `~/Documents/Resolume/Extra Effects`, not Arena's default `~/Documents/Resolume Arena/Extra Effects`: add it once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Restart Arena after installing. Requirements: Xcode command line tools and CMake 3.20 or newer. In an existing clone without the SDK, run `git submodule update --init ffgl/sdk`.
+
+- `tools/perf_check.sh` runs the full test and performance gate (see [Testing](#testing)).
+- `tools/make_release.sh v4.1.0` needs a clean, committed tree (or `--allow-dirty`) and builds a release from scratch in `build-release/` (universal, ad-hoc signed, verified, tested with `perf_check.sh` unless `--skip-tests`) and writes the zip (with `Install.command` and `INSTALL.txt` from `tools/release/`), `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.0/`. The version must match `project(... VERSION)` in `ffgl/LightPassMixer/CMakeLists.txt`; notes come from `tools/release/<version>.md`.
+
+### Repository layout
 
 | Path | Content |
 |---|---|
@@ -93,11 +116,11 @@ Render the pack at the composition resolution: a 4K pack in a 1080p composition 
 | `ffgl/harness/` | headless FFGL host used by the tests and benchmarks |
 | `ffgl/sdk/` | FFGL SDK (git submodule) |
 | `blender/` | the three user scripts: setup, verify, export |
-| `tools/` | perf gate, install script, accuracy check, pack tools |
+| `tools/` | perf gate, install and release scripts, accuracy check, pack tools |
 | `tools/test_scene/` | demo "temple" scene used only by the tests |
 
 Renders, `.blend` files and `.lpack` packs are not in git.
 
-## Testing
+### Testing
 
-`tools/perf_check.sh` builds the plugin and runs the whole gate: unit tests, the frozen parameter layout, image accuracy against the Blender reference, GL state validation, leak tests and benchmarks against `tools/perf_budget.json`. On a fresh clone, run `tools/test_scene/make_test_pack.sh` once to render the test pack.
+`tools/perf_check.sh` builds the plugin and runs the whole gate: unit tests, the frozen parameter layout, image accuracy against the Blender reference, GL state validation, leak tests and benchmarks against `tools/perf_budget.json`. On a fresh clone, run `tools/test_scene/make_test_pack.sh` once to render the test pack. `LPM_BUILD=<dir> tools/perf_check.sh` tests another build directory (the release script uses it for `build-release/`).

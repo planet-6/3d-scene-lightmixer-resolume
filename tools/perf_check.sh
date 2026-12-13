@@ -3,10 +3,12 @@
 # (obe poti izrisa), GL stanje (debug bundle), puscanje pomnilnika in hitrost proti mejam
 # iz tools/perf_budget.json. Testi tecejo zaporedno (nikoli dva tezka hkrati).
 # Zagon: tools/perf_check.sh        Izhod: .perf/report.json, koda 0 = PASS.
+# LPM_BUILD=<mapa> testira drug build direktorij (tools/make_release.sh: build-release), privzeto
+# ffgl/LightPassMixer/build.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/ffgl/LightPassMixer"
-B="$SRC/build"
+B="${LPM_BUILD:-$SRC/build}"
 H="$B/lpm_harness"
 REL="$B/Planet6 LightPassMixer.bundle"
 DBG="$B/Planet6 LightPassMixer Debug.bundle"
@@ -28,7 +30,7 @@ echo "== lint"
 python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
 # host in orodja: zamenljivi znaki (pravilo velja za vse kodne datoteke)
 python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh \
-  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt || fail "perf_lint (tools)"
+  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt "$ROOT"/tools/release/Install.command || fail "perf_lint (tools)"
 echo "== build"
 [ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"
 BUILD_LOG=$(cmake --build "$B" -j 4 2>&1) || { echo "$BUILD_LOG" | grep -E "error" | head -20; fail "build"; }

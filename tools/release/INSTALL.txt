@@ -1,0 +1,82 @@
+Planet6 LightPassMixer - install
+================================
+
+Requirements
+------------
+- macOS 10.15 or newer, Apple Silicon or Intel (the bundle is universal)
+- Resolume Arena (FFGL plugins)
+- To make your own scenes: Blender 5.x with Cycles (tested with 5.2.1)
+
+Arena loads plugins from "Documents > Resolume Arena > Extra Effects" in
+your home folder (Arena creates it on first start). If you keep plugins in
+another folder, add that folder in Arena > Preferences > Video >
+"FreeFrame (FFGL) Plugin Directories" and copy the bundle there instead.
+
+Quit Resolume Arena first: it reads plugins only when it starts.
+
+Install with Install.command (easiest)
+--------------------------------------
+1. Double-click Install.command in this folder. A Terminal window opens,
+   installs the plugin, removes the download quarantine and checks the
+   signature. An older copy of the plugin is moved to the Trash (or, if
+   macOS does not allow that, to Documents > Resolume Arena > Replaced
+   Plugins, which you can delete). If another folder that Arena scans
+   holds the same plugin (for example an older copy you added in
+   Preferences), the installer names it and leaves it alone.
+
+   macOS may refuse to open Install.command because it is "not from an
+   identified developer" (it is not notarized by Apple). Then:
+   - macOS 15 and newer: open System Settings > Privacy & Security,
+     scroll down, click "Open Anyway" next to the message about
+     Install.command and confirm, then double-click it again.
+   - older macOS: right-click (Control-click) Install.command > Open > Open.
+   If that does not work, use the manual install below.
+
+2. Start Resolume Arena. The plugin is in Sources as "P6 LightPassMixr".
+   Drag it onto a clip, click "Scene" and pick a .lpack file.
+
+Manual install
+--------------
+1. In Terminal, from the folder this file is in:
+
+     mkdir -p "$HOME/Documents/Resolume Arena/Extra Effects"
+     cp -R "Planet6 LightPassMixer.bundle" "$HOME/Documents/Resolume Arena/Extra Effects/"
+
+   (Or copy "Planet6 LightPassMixer.bundle" with Finder into
+   Documents > Resolume Arena > Extra Effects.)
+
+2. Remove the download quarantine. The bundle is ad-hoc signed, not
+   notarized by Apple, so macOS blocks it while the quarantine flag that
+   the browser set is still on it:
+
+     xattr -dr com.apple.quarantine "$HOME/Documents/Resolume Arena/Extra Effects/Planet6 LightPassMixer.bundle"
+
+3. Start Resolume Arena and find "P6 LightPassMixr" in Sources.
+
+Update
+------
+Quit Arena and run Install.command from the new download (or repeat the
+manual install; delete the old bundle first).
+
+Uninstall
+---------
+1. Quit Resolume Arena.
+2. In Finder, open Documents > Resolume Arena > Extra Effects and move
+   "Planet6 LightPassMixer.bundle" to the Trash. Or in Terminal:
+
+     mv "$HOME/Documents/Resolume Arena/Extra Effects/Planet6 LightPassMixer.bundle" "$HOME/.Trash/"
+
+Your .lpack files and Arena compositions are not touched.
+
+Make a scene (.lpack)
+---------------------
+A .lpack holds the light passes of one Blender scene. The three scripts in
+blender/ make it from your own saved .blend:
+
+  blender/setup_passes.py    adds the light pass outputs
+  blender/verify_passes.py   checks that the passes add up to the image
+  blender/export_pack.py     packs the passes into scene.lpack
+
+See README.md, "Make a scene (.lpack)", for the scene setup and the
+exact commands. MANUAL.md, "Making a light-pass bundle (.lpack)", has
+every rule and the messages the scripts and the plugin can show.

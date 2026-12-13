@@ -255,6 +255,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - `ffgl/harness/lpm_harness.mm` is a headless FFGL host (CGL, OpenGL 4.1 Core) that loads the bundle through `plugMain`, as Arena does.
   - `lpm_harness twopass <bundle> <lpack> [lpackB|-] [nohoststate]` (lpackB: the same pack under another path, for the Scene Fade case) checks two-pass mixing through the test hooks `LpmTestSetTwoPass` (auto / never / always) and `LpmTestTwoPassCounters` (two-pass draws, bytes of two-pass textures).
   - `lpm_harness loadbench <bundle> <packA> <packB> [W H dynamic fps]` paces frames at 60 fps (like Arena) or the given fps, finishes every frame with `glFinish` and reports the longest frame of the first load and of a scene switch, plus the memory footprint. `bench` also reports `load_fp_peak_mb`.
+  - Large test packs: `tools/upscale_pack.py` scales a pack up (e.g. 720p to a synthetic 3840x2160 pack, bilinear plus slight grain) with Blender's Python, which has numpy.
 
 ## Build and install
 
@@ -264,6 +265,7 @@ cmake -S ffgl/LightPassMixer -B ffgl/LightPassMixer/build -DCMAKE_BUILD_TYPE=Rel
 tools/install_plugin.sh     # universal arm64 + x86_64, ad-hoc signed, into ~/Documents/Resolume/Extra Effects
 ```
 
-- `install_plugin.sh` builds the `LightPassMixer` target in the existing build directory (configure it once with the `cmake -S` line), signs `Planet6 LightPassMixer.bundle`, replaces any older copy in `~/Documents/Resolume/Extra Effects` and prints its architectures.
+- `install_plugin.sh` builds the `LightPassMixer` target in the existing build directory (configure it once with the `cmake -S` line), signs `Planet6 LightPassMixer.bundle`, replaces any older copy in `~/Documents/Resolume/Extra Effects` and prints its architectures. That is a developer folder: Arena's default is `~/Documents/Resolume Arena/Extra Effects`, so add this one once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Users install the release zip with its `Install.command`.
 - Restart Arena after installing; it reads plugins at startup.
 - `tools/perf_check.sh` builds into the same directory (also the Debug bundle and `lpm_harness`); it needs the pack from "Making a light-pass bundle".
+- `tools/make_release.sh v4.1.0 [--skip-tests] [--allow-dirty]` builds a release from scratch in `build-release/` (this build directory stays untouched), signs and verifies it, runs `perf_check.sh` on it (`LPM_BUILD`) and writes the zip for GitHub Releases, `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.1.0/`.
