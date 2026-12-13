@@ -26,8 +26,8 @@ record() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read().strip().sp
 
 echo "== lint"
 python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
-# host, orodja in hooki: zamenljivi znaki (pravilo iz CLAUDE.md velja za vse kodne datoteke)
-python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh "$ROOT"/tools/hooks/*.sh \
+# host in orodja: zamenljivi znaki (pravilo velja za vse kodne datoteke)
+python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh \
   "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt || fail "perf_lint (tools)"
 echo "== build"
 [ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"

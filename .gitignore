@@ -27,8 +27,9 @@ renders/
 /PLAN.md
 /docs/
 
-# lokalne nastavitve Claude Code (hooki za perf gate ostanejo samo lokalno)
+# lokalne nastavitve Claude Code in njegovi hooki za perf gate (samo lokalno)
 .claude/
+tools/hooks/
 
 # OS in urejevalniki
 .DS_Store
