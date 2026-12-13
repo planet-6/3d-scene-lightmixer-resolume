@@ -39,6 +39,11 @@ set_target_properties(LightPassMixer PROPERTIES
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
   MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
 )
+# Ad-hoc podpis celega bundla po vsakem buildu. Linker podpise samo binarno datoteko, zato
+# podpis bundla ni veljaven in novejsi macOS tak bundle ob nalaganju v Areno zavrne.
+add_custom_command(TARGET LightPassMixer POST_BUILD
+  COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:LightPassMixer>"
+  VERBATIM)
 
 # Testni host: nalozi bundle prek plugMain v nevidnem OpenGL 4.1 kontekstu,
 # preveri sliko in meri cas GPU/CPU ter pomnilnik.
@@ -71,3 +76,6 @@ set_target_properties(LightPassMixerDebug PROPERTIES
   MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
   MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
 )
+add_custom_command(TARGET LightPassMixerDebug POST_BUILD
+  COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:LightPassMixerDebug>"
+  VERBATIM)
