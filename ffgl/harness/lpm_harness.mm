@@ -52,6 +52,7 @@ static double ThreadCpuMs()
 }
 
 static FF_Main_FuncPtr g_main = nullptr;
+static void* g_bundle         = nullptr;// za testne kljuce plugina (dlsym)
 static std::vector< std::string > g_logs;
 static bool g_ready = false;
 static int g_processFails = 0;// FF_PROCESS_OPENGL, ki ni vrnil FF_SUCCESS (meritev bi merila prazen frame)
@@ -163,6 +164,7 @@ static bool LoadBundle( const std::string& bundle )
 		fprintf( stderr, "dlopen failed: %s\n", dlerror() );
 		return false;
 	}
+	g_bundle    = h;
 	g_main      = (FF_Main_FuncPtr)dlsym( h, "plugMain" );
 	auto setLog = (FF_SetLogCallback_FuncPtr)dlsym( h, "SetLogCallback" );
 	if( setLog )
@@ -1458,6 +1460,71 @@ static int Scenarios( const char* bundle, const char* lpack, const char* badLpac
 	S.SetText( "Scene", sw.c_str() );
 	const int cutReady   = waitReady();
 	const double cutDiff = MaxDiff( ReadRGB( ts ), sref );
+	// 8. nalaganje brez napredka (zataknjen disk): testna kljuca plugina zadrzita sloje in dasta lazno
+	//    uro (0.5 s na frame), zato test ne caka 10 s. Pricakujemo: noben log, dokler napredek prihaja
+	//    (sloj vsakih 5 s), natanko en log ob zastoju in nov log ob novem nalaganju.
+	int stallFails = 0;
+	{
+		auto holdLoad = (void ( * )( int ))dlsym( g_bundle, "LpmTestHoldLoad" );
+		auto setClock = (void ( * )( double ))dlsym( g_bundle, "LpmTestSetPumpClock" );
+		const std::string st1 = dir + "/stall1.lpack", st2 = dir + "/stall2.lpack", st3 = dir + "/stall3.lpack";
+		for( const std::string& p : { st1, st2, st3 } )
+		{
+			unlink( p.c_str() );
+			if( symlink( real, p.c_str() ) != 0 )
+				return 2;
+		}
+		if( !holdLoad || !setClock )
+			stallFails = 100;
+		else
+		{
+			const char* kStall = "made no progress for 10 s";
+			double clk         = 1000.0;
+			auto stallFrames   = [ & ]( int frames ) {
+				for( int i = 0; i < frames; ++i )
+				{
+					setClock( clk );
+					Frame( S, ts, 128.0f );
+					clk += 0.5;
+					usleep( 2000 );// cas za delovno nit (sloj mora biti prebran)
+				}
+			};
+			// a) napredek vsakih 5 s (10 frame-ov): nikoli 10 s brez novega sloja
+			g_logs.clear();
+			holdLoad( 0 );
+			S.SetText( "Scene", st1.c_str() );
+			for( int k = 1; k <= 14; ++k )
+			{
+				holdLoad( k );
+				stallFrames( 10 );
+			}
+			stallFrames( 10 );
+			const int progressLines = LogCount( kStall ), progressReady = readyLogs();
+			// b) nova scena se ne premakne: natanko en log (tudi po nadaljnjih 20 s)
+			g_logs.clear();
+			holdLoad( 0 );
+			S.SetText( "Scene", st2.c_str() );
+			stallFrames( 30 );
+			const int stallLines = LogCount( kStall );
+			stallFrames( 40 );
+			const int stallLinesLater = LogCount( kStall );
+			const int keptLines       = LogCount( "made no progress for 10 s (0 of 14 passes on the GPU), keeping the current scene" );
+			// c) novo nalaganje (druga pot) med zastojem: nov log
+			g_logs.clear();
+			S.SetText( "Scene", st3.c_str() );
+			stallFrames( 30 );
+			const int freshLines = LogCount( kStall );
+			holdLoad( -1 );
+			setClock( -1.0 );
+			waitReady();
+			stallFails = ( progressLines != 0 ) + ( progressReady != 1 ) + ( stallLines != 1 ) + ( stallLinesLater != 1 ) + ( keptLines != 1 ) + ( freshLines != 1 );
+			if( stallFails )
+				fprintf( stderr, "load stall: progress lines %d ready %d, stall lines %d later %d kept %d, fresh %d\n", progressLines, progressReady,
+						 stallLines, stallLinesLater, keptLines, freshLines );
+		}
+		for( const std::string& p : { st1, st2, st3 } )
+			unlink( p.c_str() );
+	}
 	const int fadeFails  = ( blackReady != 1 ) + !( midRatio > 0.15 && midRatio < 0.92 ) + ( endMean > 0.002 ) + ( cutReady != 1 ) + ( cutDiff > 0.01 );
 	if( fadeFails )
 		fprintf( stderr, "scene fade: ready %d, mid ratio %.3f, end mean %.4f, cut ready %d diff %.4f\n", blackReady, midRatio, endMean, cutReady, cutDiff );
@@ -1477,8 +1544,8 @@ static int Scenarios( const char* bundle, const char* lpack, const char* badLpac
 				 switchWorst, switchReady, failWorst, keptLog ? 1 : 0, retryReady, sameReady, reexportReady, reexportWorst, tooLarge ? 1 : 0,
 				 badOffRejected ? 1 : 0, badOffWorst, readError ? 1 : 0, shrinkWorst, shrinkReady );
 	printf( "{\"overlap_rejected\": %d, \"stall_jump\": %.5f, \"restart_diff_own\": %.5f, \"return_diff\": %.5f, "
-			"\"fade_residual\": %.7f, \"low_fps_progress\": %.4f, \"ui_fails\": %d, \"all_color_diff\": %.5f, \"all_half_from_white\": %.5f, \"chase_a_diff\": %.5f, \"chase_b_moved\": %.5f, \"ab_bri_dims\": %.5f, \"scene_switch_fails\": %d, \"scene_fade_fails\": %d, \"process_fails\": %d, \"glerror\": %u}\n",
-			overlapRejected ? 1 : 0, stallJump, restartForeign, returnDiff, fadeResidual, lowFpsProgress, uiFails, allColorDiff, allHalfFromWhite, chaseADiff, chaseBMoved, abDimmed, sceneFails, fadeFails, g_processFails, glGetError() );
+			"\"fade_residual\": %.7f, \"low_fps_progress\": %.4f, \"ui_fails\": %d, \"all_color_diff\": %.5f, \"all_half_from_white\": %.5f, \"chase_a_diff\": %.5f, \"chase_b_moved\": %.5f, \"ab_bri_dims\": %.5f, \"scene_switch_fails\": %d, \"scene_fade_fails\": %d, \"load_stall_fails\": %d, \"process_fails\": %d, \"glerror\": %u}\n",
+			overlapRejected ? 1 : 0, stallJump, restartForeign, returnDiff, fadeResidual, lowFpsProgress, uiFails, allColorDiff, allHalfFromWhite, chaseADiff, chaseBMoved, abDimmed, sceneFails, fadeFails, stallFails, g_processFails, glGetError() );
 	return 0;
 }
 

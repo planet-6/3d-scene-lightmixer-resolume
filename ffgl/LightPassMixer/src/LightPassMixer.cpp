@@ -178,6 +178,14 @@ static void ReportClockMode( int mode, float freeBpm, float rawBpm, float rawPha
 	FFGLLog::LogToHost( msg );
 }
 
+// Samo za test (lpm_harness, prek dlsym): lazna ura za stetje nalaganja brez napredka v sekundah
+// (< 0 = prava ura). Arena tega ne klice; bere se samo med nalaganjem (PumpScene).
+static std::atomic< double > g_testPumpClock{ -1.0 };
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestSetPumpClock( double seconds )
+{
+	g_testPumpClock.store( seconds, std::memory_order_relaxed );
+}
+
 // ------------------------------------------------------------------ parametri
 
 void LightPassMixer::AddRangedParam( unsigned int index, const char* name, float def, float lo, float hi )
@@ -561,7 +569,8 @@ void LightPassMixer::PumpScene()
 	// Stejemo samo cas med klici PumpScene (najvec 0.5 s na klic), zato klip, ki ne rise, ali
 	// pocasen, a delujoc disk ne sprozi lazne napake; vsak nov sloj na GPU stetje ponastavi.
 	const lpm::SharedScene* loading = nextScene ? nextScene : scene;
-	const auto pumpNow              = std::chrono::steady_clock::now();
+	const double testClock          = g_testPumpClock.load( std::memory_order_relaxed );
+	const double pumpNow            = testClock >= 0.0 ? testClock : std::chrono::duration< double >( std::chrono::steady_clock::now().time_since_epoch() ).count();
 	const int done                  = loading->uploaded.load();
 	if( done != loadProgress )
 	{
@@ -569,7 +578,7 @@ void LightPassMixer::PumpScene()
 		loadStallSec = 0.0;
 	}
 	else
-		loadStallSec += std::min( std::chrono::duration< double >( pumpNow - lastPump ).count(), 0.5 );
+		loadStallSec += std::min( std::max( pumpNow - lastPump, 0.0 ), 0.5 );
 	lastPump = pumpNow;
 	if( !slowLoadLogged && loadStallSec > 10.0 )
 	{

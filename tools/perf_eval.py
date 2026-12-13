@@ -60,6 +60,7 @@ def main():
     check("scenarios.ab_palette_ignores_group_bri (1 = yes)", None if not sc else (1 if sc.get("ab_bri_dims", 0) < 0.005 else 0), 0)
     check("scenarios.scene_switch_fails (no black, reload, keep on error, size limit)", sc.get("scene_switch_fails"), 0)
     check("scenarios.scene_fade_fails (crossfade mixes, ends, 0 = cut)", sc.get("scene_fade_fails"), 0)
+    check("scenarios.load_stall_fails (no-progress log: none while loading, once on stall, again on new load)", sc.get("load_stall_fails"), 0)
     check("scenarios.glerror", sc.get("glerror"), 0)
     check("scenarios.process_fails", sc.get("process_fails"), 0)
     # Glavna pot: noben ProcessOpenGL ni padel, plugin ni javil rezervne poti (predpomnilnik,

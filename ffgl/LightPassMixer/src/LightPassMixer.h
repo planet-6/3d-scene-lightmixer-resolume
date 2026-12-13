@@ -179,7 +179,7 @@ private:
 	std::atomic< bool > loadFailed{ false };    // zadnje nalaganje ni uspelo: isto pot lahko izberes znova
 	std::atomic< uint64_t > loadedSig{ 0 };      // podpis nalozene datoteke: nov izvoz na isto pot = ponovno nalaganje
 	// Nalaganje brez napredka: log, ko se 10 s klicev PumpScene noben sloj ne premakne na GPU
-	std::chrono::steady_clock::time_point lastPump;
+	double lastPump     = 0.0;// cas zadnjega klica PumpScene v sekundah
 	int loadProgress    = -1; // zadnje videno stevilo slojev na GPU
 	double loadStallSec = 0.0;// cas brez napredka (samo med klici PumpScene)
 	bool slowLoadLogged = true;

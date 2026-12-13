@@ -9,6 +9,9 @@ namespace lpm
 {
 static std::mutex g_cacheMutex;
 static std::vector< std::unique_ptr< SharedScene > > g_scenes;
+// Samo za test (lpm_harness, prek dlsym): najvec toliko slojev na sceno gre na GPU (-1 = brez meje).
+// Arena tega ne klice; bere se samo med nalaganjem (Pump), ne v vroci poti.
+static std::atomic< int > g_testHoldLayers{ -1 };
 
 static void* CurrentShareGroup()
 {
@@ -115,7 +118,8 @@ bool SceneCache::Pump( SharedScene* scene )
 		return false;// druga instanca ravno nalaga, ne cakamo
 	if( scene->Ready() )
 		return true;
-	if( scene->file.Failed() || scene->uploaded >= scene->file.LayersReady() )
+	const int hold = g_testHoldLayers.load( std::memory_order_relaxed );
+	if( scene->file.Failed() || scene->uploaded >= scene->file.LayersReady() || ( hold >= 0 && scene->uploaded >= hold ) )
 		return false;// sloj se ni prebran (disk) ali branje ni uspelo (klicatelj preveri Failed)
 	glBindTexture( GL_TEXTURE_2D_ARRAY, scene->tex );
 	glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
@@ -133,3 +137,9 @@ bool SceneCache::Pump( SharedScene* scene )
 }
 
 }// namespace lpm
+
+// Testni kljuc (glej g_testHoldLayers): zadrzi napredek nalaganja, da harness preveri log "no progress"
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestHoldLoad( int maxLayers )
+{
+	lpm::g_testHoldLayers.store( maxLayers, std::memory_order_relaxed );
+}

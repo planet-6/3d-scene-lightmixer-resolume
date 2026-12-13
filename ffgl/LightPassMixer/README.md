@@ -94,7 +94,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - If the group names differ at the same slot, the log warns ("group 3 is now ..."). Keep the group order identical in every export.
 - Choosing the same path again reloads it when the last load failed (disk not mounted) or when the file is newer (re-exported from Blender). The scene cache compares mtime, size and inode, so instances that still use the old export keep it until they release it.
 - A failed load keeps the current scene on the output (log: "keeping the current scene").
-- A load where no pass reaches the GPU for 10 s of rendering is logged once ("made no progress for 10 s ... k of n passes on the GPU"). Only time while the clip renders counts, so a clip that is not drawn or a slow but working disk does not raise it.
+- A load where no pass reaches the GPU for 10 s of rendering is logged once ("made no progress for 10 s ... k of n passes on the GPU"). Only time while the clip renders counts, so a clip that is not drawn, or a disk that delivers at least one pass every 10 s, does not raise it.
 - Passes that are in no group (or in a group beyond 8) can never be lit; the log says how many. A header whose `layers` / `groups` count does not match its lists is rejected.
 - A pack above 3 GiB of passes is rejected before any allocation, and a failed GPU allocation is reported instead of continuing.
 - The crossfade mixes both scenes in linear light in the same shader pass (old scene weight 1 - t, new t, smoothstep curve), like both rigs lit at once. It costs the lit passes of both scenes only while it runs; no extra framebuffer.
