@@ -172,7 +172,8 @@ static void ReportClockMode( int mode, float freeBpm, float rawBpm, float rawPha
 	else if( mode == lpm::CLOCK_PHASE_INVALID )
 		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: host sent an invalid bar phase (%g), FX free-run at %.1f BPM", rawPhase, freeBpm );
 	else if( mode == lpm::CLOCK_NO_HOST )
-		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: no instance receives beat info from the host, FX free-run at %.1f BPM", freeBpm );
+		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: no rendering instance receives beat info from the host, FX free-run at %.1f BPM (%s)",
+					   freeBpm, rawBpm > 0.0f ? "last host BPM" : "host never sent a valid BPM" );
 	else
 		std::snprintf( msg, sizeof( msg ), "Planet6 LightPassMixer: clock: host sent an invalid BPM (%g), FX free-run at %.1f BPM", rawBpm, freeBpm );
 	FFGLLog::LogToHost( msg );

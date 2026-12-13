@@ -609,6 +609,75 @@ static int TestEffects()
 		}
 		check( badPhase == 1 && lost == 1, "clock mode: invalid phase and lost host info reported" );
 	}
+	// Instanca A dobiva fazo hosta pri 128 BPM, nato neha risati (bypass), B (nikoli SetBeatInfo,
+	// lasten BPM 120) risa naprej: prosti tek mora teci po zadnjem BPM hosta (128), ne po 120 od B
+	{
+		BeatClock::ResetForTests();
+		float fb = 0.0f, rb = 0.0f, rp = 0.0f;
+		double t = 400.0, b = 0.0;
+		for( int f = 0; f < 120; ++f )
+		{
+			const double bars = ( f / 60.0 ) * 128.0 / 60.0 / 4.0;
+			b                 = BeatClock::Update( t, 128.0f, (float)( bars - std::floor( bars ) ), true );
+			BeatClock::Update( t + 0.001, 120.0f, 0.0f, false );
+			BeatClock::TakeModeChange( t, fb, rb, rp );
+			t += 1.0 / 60.0;
+		}
+		const double stoppedAt = b, tStop = t - 1.0 / 60.0;
+		int noHost = 0;
+		for( int f = 0; f < 150; ++f )// 2.5 s samo B: 0.5 s bere, nato prosti tek, porocilo po 1 s
+		{
+			b = BeatClock::Update( t, 120.0f, 0.0f, false );
+			noHost += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_NO_HOST;
+			t += 1.0 / 60.0;
+		}
+		const double expect = ( t - 1.0 / 60.0 - tStop ) * 128.0 / 60.0;
+		check( noHost == 1 && fb == 128.0f && rb == 128.0f && std::fabs( ( b - stoppedAt ) - expect ) < 0.05,
+			   "clock mode: bypassed host instance, free-run keeps the last host BPM" );
+	}
+	// Host nikoli ni poslal BPM: prosti tek po BPM instance (90), v logu "host never sent a valid BPM" (rb 0)
+	{
+		BeatClock::ResetForTests();
+		float fb = 0.0f, rb = -1.0f, rp = 0.0f;
+		double t = 500.0;
+		int noHost = 0;
+		for( int f = 0; f < 90; ++f )
+		{
+			BeatClock::Update( t, 90.0f, 0.0f, false );
+			noHost += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_NO_HOST;
+			t += 1.0 / 60.0;
+		}
+		check( noHost == 1 && fb == 90.0f && rb == 0.0f, "clock mode: no host BPM ever, free-run at the instance BPM" );
+	}
+	// Veljaven BPM hosta 128, nato neveljaven BPM pri mirujoci fazi: prosti tek po 128, ne po 120
+	{
+		BeatClock::ResetForTests();
+		float fb = 0.0f, rb = 0.0f, rp = 0.0f;
+		double t = 600.0, b = 0.0;
+		for( int f = 0; f < 60; ++f )
+		{
+			const double bars = ( f / 60.0 ) * 128.0 / 60.0 / 4.0;
+			BeatClock::Update( t, 128.0f, (float)( bars - std::floor( bars ) ), true );
+			BeatClock::TakeModeChange( t, fb, rb, rp );
+			t += 1.0 / 60.0;
+		}
+		int badBpm        = 0;
+		double before = 0.0, tBefore = 0.0;
+		const double tBad = t + 1.5;// po 1 s mirujoce faze je ura prosta, merimo od 1.5 s
+		for( int f = 0; f < 150; ++f )
+		{
+			b = BeatClock::Update( t, std::nanf( "" ), 0.5f, true );
+			if( t <= tBad )
+			{
+				before  = b;
+				tBefore = t;
+			}
+			badBpm += BeatClock::TakeModeChange( t, fb, rb, rp ) == CLOCK_BAD_BPM;
+			t += 1.0 / 60.0;
+		}
+		const double rate = ( b - before ) / ( t - 1.0 / 60.0 - tBefore ) * 60.0;
+		check( badBpm == 1 && fb == 128.0f && std::fabs( rate - 128.0 ) < 0.5, "clock mode: invalid BPM free-runs at the last host BPM" );
+	}
 	check( BeatClock::SanitizeBpm( std::nanf( "" ) ) == 120.0f && BeatClock::SanitizeBpm( 0.0f ) == 120.0f && BeatClock::SanitizeBpm( 5000.0f ) == 999.0f,
 		   "sanitize bpm" );
 

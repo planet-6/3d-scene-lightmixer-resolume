@@ -11,6 +11,7 @@ struct ClockState
 	bool initialised   = false;
 	double lastUpdate  = 0.0;
 	float lastBpm      = 0.0f;
+	float hostBpm      = 0.0f;// zadnji veljaven BPM, ki ga je poslal host (0 = se nikoli)
 	float lastBarPhase = -1.0f;
 	double beats       = 0.0;
 	double barCount    = 0.0;
@@ -61,6 +62,12 @@ double BeatClock::Update( double nowSec, float bpm, float barPhase, bool hostSee
 		c.lastHost = nowSec;
 
 	const float safeBpm = SanitizeBpm( bpm );
+	if( hostSeen && safeBpm == bpm )
+		c.hostBpm = bpm;
+	// Brez instance, ki dobiva SetBeatInfo (npr. ta je bypassana), ali ob neveljavnem BPM hosta
+	// tece prosto po zadnjem veljavnem BPM hosta, ne po privzetem BPM te instance (tega host nikoli
+	// ni nastavil) ali popravljenih 120; ta ostane samo, ce host veljavnega BPM se ni poslal
+	const float runBpm  = ( ( !hostSeen || safeBpm != bpm ) && c.hostBpm > 0.0f ) ? c.hostBpm : safeBpm;
 	const bool phaseOk  = hostSeen && std::isfinite( barPhase ) && barPhase >= 0.0f && barPhase <= 1.0f;
 	if( phaseOk && c.lastBarPhase >= 0.0f && std::fabs( barPhase - c.lastBarPhase ) > 1e-6f )
 	{
@@ -84,14 +91,14 @@ double BeatClock::Update( double nowSec, float bpm, float barPhase, bool hostSee
 	}
 	else
 	{
-		c.beats += dt * (double)safeBpm / 60.0;
+		c.beats += dt * (double)runBpm / 60.0;
 		// ko se faza spet premakne, nadaljujemo iz istega takta
 		c.barCount = std::floor( c.beats / 4.0 );
 	}
 	c.lastBarPhase = phaseOk ? barPhase : -1.0f;
 
 	// nacin za log (brez logiranja tukaj: porocilo prevzame TakeModeChange)
-	// (posodobitev brez informacije hosta pride sem samo, ce je nobena instanca ni imela 0.5 s)
+	// (posodobitev brez informacije hosta pride sem samo, ce je nobena instanca, ki risa, ni imela 0.5 s)
 	int mode = CLOCK_LIVE;
 	if( !c.live )
 		mode = !hostSeen ? CLOCK_NO_HOST : ( safeBpm != bpm ? CLOCK_BAD_BPM : ( phaseOk ? CLOCK_PHASE_FROZEN : CLOCK_PHASE_INVALID ) );
@@ -100,8 +107,8 @@ double BeatClock::Update( double nowSec, float bpm, float barPhase, bool hostSee
 		c.mode      = mode;
 		c.modeSince = nowSec;
 	}
-	c.freeBpm = safeBpm;
-	c.rawBpm   = bpm;
+	c.freeBpm  = runBpm;
+	c.rawBpm   = hostSeen ? bpm : c.hostBpm;// brez hosta: zadnji BPM hosta (0 = se nikoli), za log
 	c.rawPhase = barPhase;
 	return c.beats;
 }
