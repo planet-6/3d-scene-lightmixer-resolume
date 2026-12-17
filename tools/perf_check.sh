@@ -30,7 +30,7 @@ echo "== lint"
 python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
 # host in orodja: zamenljivi znaki (pravilo velja za vse kodne datoteke)
 python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh \
-  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/blender/anim/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt "$ROOT"/tools/release/Install.command || fail "perf_lint (tools)"
+  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/blender/anim/*.py "$ROOT"/blender/render/*.py "$ROOT"/blender/render/*.sh "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt "$ROOT"/tools/release/Install.command || fail "perf_lint (tools)"
 echo "== build"
 [ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"
 BUILD_LOG=$(cmake --build "$B" -j 4 2>&1) || { echo "$BUILD_LOG" | grep -E "error" | head -20; fail "build"; }

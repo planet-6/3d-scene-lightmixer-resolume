@@ -24,9 +24,11 @@ import OpenImageIO as oiio
 KR, KB = 0.2126, 0.0722
 KG = 1.0 - KR - KB
 GAMMA = 2.4
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
-FFPROBE = "/opt/homebrew/bin/ffprobe"
-BLENDER = "/Applications/Blender.app/Contents/MacOS/Blender"
+# Poti do orodij: okolje LPM_* (make_loop.sh jih izvozi, ko jih preveri; lastna imena, da jih splosne
+# spremenljivke lupine ne povozijo) ali privzete poti na tem Macu
+FFMPEG = os.environ.get("LPM_FFMPEG") or "/opt/homebrew/bin/ffmpeg"
+FFPROBE = os.environ.get("LPM_FFPROBE") or "/opt/homebrew/bin/ffprobe"
+BLENDER = os.environ.get("LPM_BLENDER") or "/Applications/Blender.app/Contents/MacOS/Blender"
 
 
 # ---------------------------------------------------------------- varovalo pomnilnika

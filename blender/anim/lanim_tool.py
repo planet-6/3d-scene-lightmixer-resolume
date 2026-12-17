@@ -233,16 +233,23 @@ def cmd_build(a):
             entries.append({"layer": name, "kind": "core", "origin": [x0, y0], "scale": sc, "rect": list(r),
                             "emax": metas[name]["emax"], "peak": metas[name]["peak"]})
     ratio_names = [n for n in a.ratio_passes.split(",") if n]
+    rep["ratio_skipped"] = []
     for name in ratio_names:
         if name not in layers:
             raise SystemExit("--ratio-passes: %s ni pass scene" % name)
         if metas[name]["static"]:
-            log("%s: brez animacije v jedru, razmerje izpuscam" % name)
+            # format .lanim dovoli razmerje samo ob vnosu jedra istega passa (LanimFile.cpp): odboj tega passa
+            # zunaj izreza v paketu ne bo animiran
+            rep["ratio_skipped"].append(name)
+            log("OPOZORILO %s: odboj zunaj izreza, a brez animacije v jedru: razmerje izpuscam, "
+                "odboj bo v paketu staticen (vecji izrez ali --anim-passes)" % name)
             continue
         m = np.load(os.path.join(comp, name + "_msoft.npy"))
         V, s = LC.ratio_tile(sf, name, nf, bands, m, crop, (H, W))
         vmax = float(np.abs(V).max())
         if vmax <= 0:
+            rep["ratio_skipped"].append(name)
+            log("OPOZORILO %s: razmerje odboja je nicelno (vrata F-testa zaprta), izpuscam" % name)
             continue
         Yc = np.clip(np.round(512 + 511 * V / vmax), 0, 1023).astype("<u2")
         cs = (nf, Yc.shape[1] // 2, Yc.shape[2] // 2) if sub else Yc.shape

@@ -539,10 +539,12 @@ struct LoopShare
 	} clock[ 7 ];
 	bool announced          = false;
 	bool failLogged         = false;
+	int preparing           = 0;// instance v LoopReady brez zaklepa: mirovanje predvajalnika ne sprosti
 };
 static std::mutex g_loopMutex;
 static std::vector< std::unique_ptr< LoopShare > > g_loopShares;
 static const double kLoopIdleSec = 3.0;
+static const double kLoopSweepSec = 0.5;// pregled mirovanja na instanco najvec tako pogosto (CGL poizvedba in sprehod)
 static const double kLoopSameFrameSec = 0.003;// klici instanc v tem razmiku so isti izhodni frame (en izracun)
 // Loop Sync: Free = lastni fps loopa (prosti tek), sicer cel loop traja toliko udarcev skupne ure (BeatClock)
 static const int kLoopSyncCount                         = 7;
@@ -1812,18 +1814,24 @@ void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 	}
 	if( loopFailed || !loopShare )
 		return;
+	// Vsak frame en kratek nezasedeni zaklep (stanje deljenega predvajalnika); pregled mirovanja s CGL poizvedbo
+	// in sprehodom po registru najvec vsakih kLoopSweepSec na instanco. Mirovanje se zato zgodi do 0,5 s kasneje.
 	std::unique_lock< std::mutex > lock( g_loopMutex );
-	// mirovanje: predvajalniki scen te skupine kontekstov, ki jih kLoopIdleSec nobena instanca ni animirano risala
-	void* group = (void*)CGLGetShareGroup( CGLGetCurrentContext() );
-	for( auto& sh : g_loopShares )
-		if( sh->player && sh->start >= 0.0 && sh->scene->shareGroup == group && nowSec - sh->lastUse > kLoopIdleSec &&
-			sh->player->GetState() == lpm::LoopPlayer::RUNNING )
-		{
-			lpm::LoopPlayer::Dispose( sh->player );// GL viri takoj (isti share group), nit in seja v niti za pospravljanje
-			sh->player = nullptr;
-			for( LoopShare::Clock& c : sh->clock )
-				c.stamp = -1.0;
-		}
+	if( nowSec - loopSweepAt >= kLoopSweepSec || nowSec < loopSweepAt )
+	{
+		loopSweepAt = nowSec;
+		// mirovanje: predvajalniki scen te skupine kontekstov, ki jih kLoopIdleSec nobena instanca ni animirano risala
+		void* group = (void*)CGLGetShareGroup( CGLGetCurrentContext() );
+		for( auto& s : g_loopShares )
+			if( s->player && s->preparing == 0 && s->start >= 0.0 && s->scene->shareGroup == group &&
+				nowSec - s->lastUse > kLoopIdleSec && s->player->GetState() == lpm::LoopPlayer::RUNNING )
+			{
+				lpm::LoopPlayer::Dispose( s->player );// GL viri takoj (isti share group), nit in seja v niti za pospravljanje
+				s->player = nullptr;
+				for( LoopShare::Clock& c : s->clock )
+					c.stamp = -1.0;
+			}
+	}
 	LoopShare* sh = loopShare;
 	if( !sh->player )
 	{
@@ -1859,8 +1867,33 @@ void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 	loopLive = false;
 	if( st != lpm::LoopPlayer::RUNNING )
 		return;
+	// LoopReady prevaja shaderje: brez zaklepa. Predvajalnik ostane: ta instanca drzi ref (StopLoop drugih ga ne
+	// odstrani), preparing pa mirovanju iz drugih instanc prepove, da ga sprosti (ne glede na trajanje prevajanja).
+	// Varovalo (RAII): preparing se zmanjsa pod zaklepom tudi, ce LoopReady vrze izjemo
+	struct Preparing
+	{
+		LoopShare* sh;
+		std::unique_lock< std::mutex >& lock;
+		Preparing( LoopShare* s, std::unique_lock< std::mutex >& l ) : sh( s ), lock( l )
+		{
+			++sh->preparing;
+			lock.unlock();
+		}
+		~Preparing()
+		{
+			if( !lock.owns_lock() )
+				lock.lock();
+			--sh->preparing;
+		}
+	};
+	const int gen = sh->gen;
+	bool ready    = false;
 	std::string why;
-	if( !LoopReady( why ) )
+	{
+		Preparing guard( sh, lock );
+		ready = LoopReady( why );
+	}
+	if( !ready )
 	{
 		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + why ).c_str() );
 		lock.unlock();
@@ -1868,9 +1901,11 @@ void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 		loopFailed = true;
 		return;
 	}
+	if( sh->player != loop || sh->gen != gen )
+		return;// varovalo: predvajalnik se je med pripravo zamenjal, naslednji frame pripravi znova (loopLive ostane false)
 	loopLive  = true;
 	loopKnown = true;
-	loopGen   = sh->gen;
+	loopGen   = gen;
 	if( sh->start < 0.0 )
 		sh->start = nowSec;// skupna ura vseh instanc te scene (ostane tudi cez mirovanje)
 	sh->lastUse = nowSec;

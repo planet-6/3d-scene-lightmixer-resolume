@@ -20,7 +20,7 @@
 #   --groups  skupine brez vprasanja (brez terminala se uporabi obstojeca <ime>.groups.json)
 #   --yes     brez vprasanja za oceno
 #   --fresh   pobrise prejsnje renderje tega profila (loop_scout, loop_base, loop_core_<profil>) in nacrt
-#   BLENDER (okolje) = pot do Blenderja
+#   BLENDER, LPM_FFMPEG, LPM_FFPROBE (okolje) = poti do orodij (privzeto Blender.app in ffmpeg iz PATH ali Homebrew)
 # Izhod: <mapa passov>/<ime .blend>_<profil>.lpack in .lanim; renderji v <mapa passov>/loop_{scout,base,core_<profil>}.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,6 +33,16 @@ BLEND="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; shift
 [ -x "$B" ] || die "ni Blenderja $B (nastavi BLENDER)"
 BP="${LPM_BLENDER_PY:-$(ls -d "$(dirname "$B")"/../Resources/*/python/bin/python3* 2>/dev/null | sort -V | tail -1)}"
 [ -x "$BP" ] || die "ni Blenderjevega Pythona (nastavi LPM_BLENDER_PY)"
+# ffmpeg in ffprobe potrebuje sele gradnja (korak 6): preveri ju zdaj, ne po urah renderiranja
+# najprej Homebrew (preizkusen z libx265), sele nato PATH
+pick_tool() { if [ -x "/opt/homebrew/bin/$1" ]; then echo "/opt/homebrew/bin/$1"; else command -v "$1" || echo "/opt/homebrew/bin/$1"; fi; }
+LPM_FFMPEG="${LPM_FFMPEG:-$(pick_tool ffmpeg)}"
+LPM_FFPROBE="${LPM_FFPROBE:-$(pick_tool ffprobe)}"
+[ -x "$LPM_FFMPEG" ] || die "ni ffmpeg $LPM_FFMPEG (nastavi LPM_FFMPEG)"
+[ -x "$LPM_FFPROBE" ] || die "ni ffprobe $LPM_FFPROBE (nastavi LPM_FFPROBE)"
+"$LPM_FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q libx265 || die "ffmpeg $LPM_FFMPEG nima kodirnika libx265"
+# isti Blender, ffmpeg in ffprobe tudi za denoise in kodiranje v lanim_core.py
+export LPM_BLENDER="$B" LPM_FFMPEG LPM_FFPROBE
 PROFILE=75; GROUP_SPEC=""; HAVE_GROUPS=0; YES=0; FRESH=0; LIMIT=6144
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -70,8 +80,25 @@ IFS='|' read -r DIR FS FE FPS RX RY RP <<< "$INFO"
 DIR="${DIR%/}"
 N=$((FE - FS + 1))
 [ $((N % 2)) -eq 0 ] || die "loop ima $N slicic ($FS do $FE): potrebno je sodo stevilo (izvidnik vzame vsako drugo)"
-"${PY[@]}" -c 'import sys; sys.path.insert(0, sys.argv[1]); import lanim_compose as LC; LC.Bands(int(sys.argv[2]), int(sys.argv[3]))' \
-    "$ROOT/blender/anim" "$N" "$FPS" 2>&1 | tail -1 | grep . && die "loop $N slicic pri $FPS fps je prekratek (najmanj ~1 s)"
+# PREKRATEK samo ob zavrnitvi Bands; napaka uvoza (numpy, OpenImageIO, napacen LPM_BLENDER_PY) se izpise posebej
+BANDS=$("${PY[@]}" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import lanim_compose as LC
+try:
+    LC.Bands(int(sys.argv[2]), int(sys.argv[3]))
+except SystemExit:
+    print("PREKRATEK")
+except Exception as e:
+    print("NAPAKA_BANDS %r" % e)
+else:
+    print("OK")' "$ROOT/blender/anim" "$N" "$FPS" 2>&1)
+case "$(printf '%s\n' "$BANDS" | tail -1)" in
+    OK) ;;
+    PREKRATEK) die "loop $N slicic pri $FPS fps je prekratek (najmanj ~1 s)" ;;
+    NAPAKA_BANDS*) die "loop $N slicic pri $FPS fps ni veljaven: $(printf '%s\n' "$BANDS" | tail -1 | cut -d' ' -f2-)" ;;
+    *) printf '%s\n' "$BANDS" | tail -5 >&2; die "Blenderjev Python $BP ne nalozi orodja (blender/anim): glej napako zgoraj" ;;
+esac
 [ $((RX % 4)) -eq 0 ] && [ $((RY % 4)) -eq 0 ] || die "resolucija ${RX}x${RY} mora biti deljiva s 4 (izvidnik je v 1/4 locljivosti)"
 [ "$RP" = 100 ] || echo "opozorilo: scena ima resolution % $RP; paket bo v polni resoluciji ${RX}x${RY}"
 SC="$DIR/loop_scout"; BA="$DIR/loop_base"; CO="$DIR/loop_core_$PROFILE"
@@ -160,10 +187,25 @@ MB_B=$(mb "$BA/lightpasses_$F1.exr"); MB_C=$(mb "$CO/lightpasses_$F1.exr")
 GB_C=$(du -sm "$CO/guides/guides_${F1}_albedo.exr" "$CO/guides/guides_${F1}_normal.exr" 2>/dev/null | awk '{s+=$1} END {print s+0}')
 EST_S=$(( missing_b * ${TB:-120} + missing_c * ${TC:-60} ))
 EST_MB=$(( missing_b * (${MB_B:-0} + 40) + missing_c * (${MB_C:-0} + GB_C) ))
+# Gradnja (korak 6) v $WORK/build: ravnine Y/Cb/Cr vseh passov ostanejo do kodiranja (uint16, 4:2:0 = 3 B,
+# 4:4:4 = 6 B na piksel jedra na slicico), dekodiran atlas za kontrolo najvec toliko kot ravnine,
+# poleg tega en prehoden float32 diff (12 B na piksel). Stejem vse passe (zgornja meja; staticni ne pisejo ravnin).
+NP=$("${PY[@]}" -c 'import sys; sys.path.insert(0, sys.argv[1]); import lanim_compose as LC; print(len(LC.passes_in(sys.argv[2])))' \
+    "$ROOT/blender/anim" "$CO/lightpasses_$F1.exr") || die "ne preberem passov iz $CO/lightpasses_$F1.exr"
+PLANE_B=3; [ "$PROFILE" = 100 ] && PLANE_B=6
+BUILD_MB=$(( N * CORE_W * CORE_H * (NP * PLANE_B * 2 + 12) / 1048576 + 1024 ))
 FREE_MB=$(df -m "$DIR" | awk 'NR==2 {print $4}')
+FREE_W=$(df -m "$WORK" | awk 'NR==2 {print $4}')
 echo "  podloga: se $missing_b slicic po ~${TB:-?} s; jedro: se $missing_c slicic po ~${TC:-?} s"
-echo "  ocena: ~$((EST_S / 60)) min GPU, ~$((EST_MB / 1024)) GB na disku (prostega $((FREE_MB / 1024)) GB), gradnja ~$((N * 4 / 60 + 3)) min, do ~3 GB pomnilnika"
-[ $((EST_MB + 4096)) -lt "$FREE_MB" ] || die "premalo prostora na disku za oceno $((EST_MB / 1024)) GB"
+echo "  ocena: ~$((EST_S / 60)) min GPU, ~$((EST_MB / 1024)) GB renderjev v $DIR (prostega $((FREE_MB / 1024)) GB),"
+echo "         gradnja ~$((N * 4 / 60 + 3)) min, do ~$((BUILD_MB / 1024)) GB zacasno v $WORK ($NP passov), do ~3 GB pomnilnika"
+if [ "$(stat -f %d "$DIR")" = "$(stat -f %d "$WORK")" ]; then
+    [ $((EST_MB + BUILD_MB + 4096)) -lt "$FREE_MB" ] \
+        || die "premalo prostora na disku: renderji ~$((EST_MB / 1024)) GB + gradnja ~$((BUILD_MB / 1024)) GB, prostega $((FREE_MB / 1024)) GB"
+else
+    [ $((EST_MB + 4096)) -lt "$FREE_MB" ] || die "premalo prostora v $DIR za renderje ~$((EST_MB / 1024)) GB"
+    [ $((BUILD_MB + 4096)) -lt "$FREE_W" ] || die "premalo prostora v $WORK za gradnjo ~$((BUILD_MB / 1024)) GB (nastavi TMPDIR)"
+fi
 if [ $YES = 0 ] && [ $((missing_b + missing_c)) -gt 0 ]; then
     [ -t 0 ] || die "ni terminala za vprasanje: dodaj --yes"
     read -r -p "Nadaljujem? [Enter = da, n = ne] " ans
@@ -190,7 +232,9 @@ mkdir -p "$WORK/build"
 "${PY[@]}" "$ROOT/blender/anim/lanim_tool.py" build --profile "$PROFILE" --base "$BA" --core "$CO" --scout "$SC" --crop "$CROP" \
     --blend "$BLEND" --groups "$GROUPS_FILE" --ratio-passes "$RATIO" --fps "$FPS" --out "$OUT" --work "$WORK/build" > "$WORK/build.log" 2>&1 \
     || { tail -15 "$WORK/build.log"; die "gradnja se je ustavila (dnevnik $WORK/build.log)"; }
-grep -E 'MB/s|preverba|konec' "$WORK/build.log" | sed 's/^/  /'
+grep -E 'MB/s|preverba|konec|OPOZORILO' "$WORK/build.log" | sed 's/^/  /'
+SKIPPED=$("${PY[@]}" -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1]))["ratio_skipped"]))' "$WORK/build/report.json" 2>/dev/null) \
+    || SKIPPED="(ne preberem $WORK/build/report.json: preveri vrstice OPOZORILO zgoraj)"
 rm -rf "$WORK/build/comp" "$WORK/build/dc_in" "$WORK/build/dc_den"
 
 echo
@@ -199,3 +243,9 @@ echo "  nacrt: $PLAN.png, skupine: $BA/${STEM}_groups.png"
 echo "  v Areni: LightPass Mixer > Scene > $(basename "$OUT") (Loop je privzeto vklopljen)"
 echo "  renderji (lahko jih pobrises, ko je paket dober): $SC $BA $CO"
 echo "  dnevniki: $WORK"
+if [ -n "$SKIPPED" ]; then
+    echo
+    echo "  POZOR: odboj zunaj izreza je v paketu STATICEN za: $SKIPPED"
+    echo "         (pass nima gibanja v jedru; vecji izrez ali --anim-passes). Preveri v Areni."
+fi
+exit 0

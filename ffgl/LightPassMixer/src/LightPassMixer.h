@@ -208,6 +208,7 @@ private:
 	bool loopKnown  = false;// layerAnim velja za to sceno (ostane tudi med mirovanjem)
 	bool loopFailed = false;// napaka za to sceno: brez ponovnega poskusa do nove scene ali vklopa
 	int loopGen     = -1;   // generacija predvajalnika deljene scene, za katero so tabele pripravljene
+	double loopSweepAt = -1.0e9;// zadnji pregled mirovanja te instance (s), najvec vsakih kLoopSweepSec
 	unsigned char layerAnim[ kMaxLayers ];// sloj ima animiran ostanek (po indeksu sloja paketa)
 	float animData[ kMaxLayers * 4 ];
 	float staticData[ kMaxLayers * 4 ];

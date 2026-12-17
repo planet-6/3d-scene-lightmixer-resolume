@@ -46,7 +46,7 @@ def pass_motion(files, name, bands):
     n = xb.shape[0]
     P = np.abs(np.fft.rfft(xb, axis=0)) ** 2
     k3 = bands.k3
-    kn = (int(round(4 * k3 / 3.0)), min(P.shape[0] - 1, int(round(7 * k3 / 3.0))))
+    kn = bands.scout_noise                        # sum 4..7 Hz izvidnika, isti pas kot gradnja (Bands)
     s_lo = P[1:k3 + 1].sum(0) / k3
     s_n = P[kn[0]:kn[1] + 1].sum(0) / (kn[1] - kn[0] + 1)
     amp = np.sqrt(np.maximum(P[1:].sum(0) - (P.shape[0] - 1) * s_n, 0) * 2) / n

@@ -148,7 +148,14 @@ class Bands:
         self.n_noise = nb
         self.dof_noise = 2 * nb - (1 if self.nyq and self.noise[1] == nf // 2 else 0)
         self.n_hi = self.hi[1] - self.hi[0]
-        if not (1 <= self.k3 < self.hi[0] < self.hi[1] <= self.noise[0] <= self.noise[1]):
+        # izvidnik (nf // 2 faz, vsaka druga slicica): sum 4..7 Hz, omejen na njegov spekter (n // 2 + 1 binov);
+        # pri 24 in 25 fps 7 Hz ni dosegljivih. Nyquistov bin (sodo n) ima 1 prostostno stopnjo, ostali 2.
+        n = nf // 2
+        self.scout_noise = (int(round(4 * self.k3 / 3.0)), min(n // 2, int(round(7 * self.k3 / 3.0))))
+        sn = self.scout_noise[1] - self.scout_noise[0] + 1
+        self.dof_scout_noise = 2 * sn - (1 if n % 2 == 0 and self.scout_noise[1] == n // 2 else 0)
+        if not (1 <= self.k3 < self.hi[0] < self.hi[1] <= self.noise[0] <= self.noise[1]) or \
+                not (self.k3 < self.scout_noise[0] <= self.scout_noise[1]):
             raise SystemExit("loop s %d slicicami pri %d fps je prekratek za harmonski model" % (nf, fps))
 
 
@@ -327,7 +334,7 @@ def scout_ratio(scout_files, name, nf, bands):
         raise SystemExit("izvidnik ima %d faz, jedro %d slicic (pricakovano polovica)" % (n, nf))
     X = np.fft.rfft(x, axis=0)
     k3 = bands.k3
-    kn = (int(round(4 * k3 / 3.0)), int(round(7 * k3 / 3.0)))         # sum 4..7 Hz
+    kn = bands.scout_noise                                            # sum 4..7 Hz (glej Bands)
     Lm = C.blur_sep(x.mean(0)[..., None], sigma=2.0)[..., 0]
     coef = [C.blur_sep(np.stack([X[k].real, X[k].imag], -1), sigma=2.0) for k in range(1, k3 + 1)]
     h, w = x.shape[1:]
@@ -335,7 +342,7 @@ def scout_ratio(scout_files, name, nf, bands):
     Pb = np.abs(np.fft.rfft(xb, axis=0)) ** 2
     nn = kn[1] - kn[0] + 1
     f = (Pb[1:k3 + 1].sum(0) / (2 * k3)) / np.maximum(Pb[kn[0]:kn[1] + 1].sum(0) / (2 * nn), 1e-30)
-    gb = C.dilate(f > C.f_quantile(2 * k3, 2 * nn), 1).astype(np.float32)
+    gb = C.dilate(f > C.f_quantile(2 * k3, bands.dof_scout_noise), 1).astype(np.float32)
     gg = np.repeat(np.repeat(gb, 8, 0), 8, 1)
     gg = np.pad(gg, ((0, h - gg.shape[0]), (0, w - gg.shape[1])), mode="edge")
     gg = np.clip(C.blur_sep(gg[..., None], box=9)[..., 0], 0, 1)

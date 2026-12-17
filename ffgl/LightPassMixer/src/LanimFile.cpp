@@ -341,7 +341,8 @@ bool LanimFile::Parse( std::string& error )
 		const uint8_t* e    = data.data() + io + t * 16;
 		const uint64_t off  = Le64( e );
 		const uint64_t size = Le32( e + 8 );
-		if( off < (uint64_t)dof || size < 7 || off + size > F )
+		// off > F najprej: off + size bi se pri off blizu 2^64 prelil pod F
+		if( off < (uint64_t)dof || size < 7 || off > (uint64_t)F || size > (uint64_t)F - off )
 		{
 			error = "bad frame index";
 			return false;
