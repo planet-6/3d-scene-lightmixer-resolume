@@ -183,7 +183,7 @@ private:
 	};
 	bool HostStateAllowsTwoPass( OutputTarget& out );// toplo: GL poizvedbe, samo ko bi dvoprehodno sploh prislo v postev
 	// toplo: ali ta frame mesamo dvoprehodno; vmesno teksturo alocira ob prvi rabi, sprosti po kMixIdleSec brez rabe
-	bool UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out );
+	bool UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out, bool anim = false );
 	void DrawPasses( int count, int prevCount, int soft, float dither, const OutputTarget& out, float offX = 0.0f, float offY = 0.0f );
 
 	float V( unsigned int id ) const { return values[ id ].load( std::memory_order_relaxed ); }
@@ -197,7 +197,8 @@ private:
 	bool LoopReady( std::string& why );// hladno: animProgram in tabele pravokotnikov (enkrat na .lanim)
 	int SplitAnim( int count );      // toplo: prizgane luci -> animirane (animData) in ostale (staticData)
 	int AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC, bool& repeats );// toplo: slicica loopa ali -1
-	void DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, float offX, float offY );
+	void DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, const OutputTarget& out, float offX, float offY );
+	void SetAnimUniforms( GLuint prog, int prevCount, int soft, float dither, float offX, float offY );
 	void DrawScene( int count, int prevCount, int soft, float dither, const OutputTarget& out, int animFrame, GLuint texY, GLuint texC,
 					float offX = 0.0f, float offY = 0.0f );
 	LoopShare* loopShare = nullptr;// deljen predvajalnik scene (nullptr: ni .lanim, izklopljeno ali mirovanje)
@@ -214,6 +215,8 @@ private:
 	int staticCount   = 0;
 	int lastAnimFrame = -1;// slicica loopa zadnjega izrisa (-1 = staticen izris): del kljuca predpomnilnika
 	GLuint animProgram      = 0;
+	GLuint animSumProgram   = 0;// dvoprehodno (izhod vecji od paketa): animirana vsota v locljivosti paketa
+	bool animSumFailed      = false;// prevod ni uspel: animacija ostane enoprehodna (en poskus na instanco)
 	GLint locAnimLights     = -1;
 	GLint locAnimCount      = -1;
 	GLint locAnimStatic     = -1;
@@ -223,6 +226,12 @@ private:
 	GLint locAnimSoft       = -1;
 	GLint locAnimDither     = -1;
 	GLint locAnimFragOffset = -1;
+	GLint locSumAnimLights      = -1;
+	GLint locSumAnimCount       = -1;
+	GLint locSumAnimStatic      = -1;
+	GLint locSumAnimStaticCount = -1;
+	GLint locSumAnimPrevLights  = -1;
+	GLint locSumAnimPrevCount   = -1;
 
 	// Vrednosti vseh float parametrov (indeks = id). Atomic: setterji tecejo v drugi niti.
 	std::atomic< float > values[ kNumParams ];

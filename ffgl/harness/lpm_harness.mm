@@ -915,6 +915,15 @@ static int Render( const char* bundle, const char* lpack, const char* out, int w
 // ---------------------------------------------------------------- bench (hitrost, pomnilnik)
 static void LoopHooks();
 static std::string LoopStatusJson();
+// stevilo izrisov, ki so sli dvoprehodno (LpmTestTwoPassCounters), -1 = bundle tega nima
+static long long TwoPassDraws()
+{
+	auto f = (void ( * )( long long*, long long* ))dlsym( g_bundle, "LpmTestTwoPassCounters" );
+	long long d = -1, m = 0;
+	if( f )
+		f( &d, &m );
+	return d;
+}
 static bool LoopStatus( int& frame, int& players, int& threads, int& sessions );
 
 static int Bench( const char* bundle, const char* lpack, int w, int h, int frames, int instances, int reloads, int scenario )
@@ -1145,13 +1154,13 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
 			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
 			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u, "
-			"\"loop_start_frame\": %d, \"footprint_loop_mb\": %.1f, \"loop_running\": %s, \"loop_end\": %s}\n",
+			"\"loop_start_frame\": %d, \"footprint_loop_mb\": %.1f, \"loop_running\": %s, \"loop_end\": %s, \"twopass_draws\": %lld}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
 			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, g_loadFootprintPeak, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
 			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError(),
-			loopStartFrame, fpLoop, loopRunning.c_str(), LoopStatusJson().c_str() );
+			loopStartFrame, fpLoop, loopRunning.c_str(), LoopStatusJson().c_str(), TwoPassDraws() );
 	return 0;
 }
 

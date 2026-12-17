@@ -151,6 +151,29 @@ def main():
         check("anim idle (3 s without animated pass): players + threads + sessions", il.get("players", 1) + il.get("threads", 1) + il.get("sessions", 1), 0)
         rm = lanim_on.get("resume_ms")
         check("anim resume after idle (ms to first frame)", rm, 500.0, ok=rm is not None and 0 <= rm <= 500.0)
+        for lab in ("anim_frames_4k", "anim_frames_4k_debug"):
+            d = res.get(lab, {})
+            check(lab + ".failed + fallback_logs", d.get("failed", 1) + d.get("fallback_logs", 1), 0)
+        d = res.get("anim_accuracy_4k", {})
+        check("anim_accuracy_4k.mean_abs_err (two-pass, vs formula upscaled)", d.get("mean_abs_err"), an["mean_abs_err"])
+        check("anim_accuracy_4k.max_abs_err", d.get("max_abs_err"), an["max_abs_err"])
+        for lab, lim in (("anim_bench_4k", "frame_ratio_4k_soft"), ("anim_bench_4kpack", "frame_ratio_4kpack_soft")):
+            b = res.get(lab)
+            if b is None and lab == "anim_bench_4kpack":
+                continue
+            b = b or {}
+            check(lab + ".loop running", 0 if b.get("loop_start_frame", -1) >= 0 else 1, 0)
+            check(lab + ".frame_ratio (2160x3840)", b.get("frame_ratio"), an[lim])
+            check(lab + ".process_fails + fallback_logs + glerror", b.get("process_fails", 1) + b.get("fallback_logs", 1) + b.get("glerror", 1), 0)
+            check(lab + ".black_output (1 = black)", None if "out_mean_min" not in b else (1 if b["out_mean_min"] < MIN_OUT_MEAN else 0), 0)
+            check(lab + ".dynamic_frames_unchanged", (b["verify_frames"] - b["verify_changed"]) if "verify_frames" in b else None, 0)
+            td = b.get("twopass_draws")
+            if lab == "anim_bench_4k":
+                check(lab + ".two-pass draws (1080p pack in 4K)", td, 1, ok=td is not None and td > 0)
+            else:
+                check(lab + ".two-pass draws (4K pack in 4K: none)", td, 0, ok=td == 0)
+            if b:
+                info.append("%s: frame %.3f ms, floor %.3f ms" % (lab, b.get("frame_ms", 0), b.get("floor_frame_ms", 0)))
         bt = res.get("anim_beat", {})
         check("anim_beat.shown_not_wanted + fallback_logs", bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1), 0, ok=bt.get("steady_frames", 0) > 0 and bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1) == 0)
         check("anim_beat.speed (|requested - expected| frames)", abs(bt.get("want_advanced", 0) - bt.get("want_expected", 1e9)), 3.0)

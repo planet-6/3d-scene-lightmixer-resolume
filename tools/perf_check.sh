@@ -116,6 +116,17 @@ if [ -f "$ANIM/flag_soft.lanim" ] && [ -f "$ANIM/flag_sharp.lanim" ] && [ -f "$A
     rm -f "$TMP/ref_$p.yuv"
     "$H" bench "$REL" "$ANIM/flag_$p.lpack" 1080 1920 600 1 0 0 2>/dev/null | record anim_bench_$p || fail "no result for anim_bench_$p"
   done
+  # 4K izhod (P6): animirana vsota v locljivosti paketa, nato ena povecava (dvoprehodno), tocnost in Debug (GL stanje)
+  "$H" animframes "$REL" "$ANIM/flag_soft.lpack" "$TMP" 15 2160 3840 2>/dev/null | record anim_frames_4k || fail "no result for anim_frames_4k"
+  "$BP" -I "$ROOT/blender/anim/lanim_tool.py" compare-plugin "$ANIM/flag_soft.lanim" "$ANIM/flag_soft.lpack" "$TMP" --frames 15 --work "$TMP" --scale 2 2>/dev/null \
+    | record anim_accuracy_4k || fail "no result for anim_accuracy_4k"
+  rm -f "$TMP"/frame_*.f16
+  "$H" animframes "$DBG" "$ANIM/flag_soft.lpack" "$TMP" 15 2160 3840 2>/dev/null | record anim_frames_4k_debug || fail "no result for anim_frames_4k_debug"
+  rm -f "$TMP"/frame_*.f16
+  "$H" bench "$REL" "$ANIM/flag_soft.lpack" 2160 3840 300 1 0 0 2>/dev/null | record anim_bench_4k || fail "no result for anim_bench_4k"
+  if [ -f "$ANIM/flag_soft_4k.lanim" ]; then
+    "$H" bench "$REL" "$ANIM/flag_soft_4k.lpack" 2160 3840 300 1 0 0 2>/dev/null | record anim_bench_4kpack || fail "no result for anim_bench_4kpack"
+  fi
   # Loop Sync na takt: 1 beat pri 120 BPM (60 slicic loopa na sekundo pri 60 fps izhoda), skok faze takta
   "$H" animbeat "$REL" "$ANIM/flag_soft.lpack" 2 120 3 2>/dev/null | record anim_beat || fail "no result for anim_beat"
   # dve instanci iste scene: en deljen predvajalnik (ena seja dekoderja)

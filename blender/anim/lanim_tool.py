@@ -257,6 +257,19 @@ def cmd_build(a):
         raise SystemExit("kodirnik je dal %d slicic namesto %d" % (len(frames), nf))
 
     # 5. paket in .lanim
+    if a.pack_scale < 1:
+        raise SystemExit("--pack-scale mora biti 1 ali vec")
+    if a.pack_scale != 1:
+        # testno vozilo za 4K (P6): paket N-krat vecji (DC bilinearno povecan, kot ga plugin pokaze na vecjem izhodu),
+        # ostanek ostane v locljivosti renderja (merilo ploscic / N, izvor x N); pravi 4K paket pride iz 4K podloge
+        N = a.pack_scale
+        for n in dcs:
+            dcs[n] = C.q9e5(C.resize(dcs[n], H * N, W * N, "bil"))
+        for e in entries:
+            e["origin"] = [e["origin"][0] * N, e["origin"][1] * N]
+            e["scale"] = e["scale"] / N
+        W, H = W * N, H * N
+        rep["pack_scale"] = N
     sha, nbytes = write_lpack(out_lpack, groups, dcs, W, H)
     head = {"lpack_width": W, "lpack_height": H, "lpack_layers": len(layers), "lpack_data_bytes": nbytes, "lpack_sha256": sha,
             "frames": nf, "fps": a.fps, "profile": a.profile, "codec": "hevc", "chroma": prof["chroma"], "bit_depth": 10,
@@ -267,7 +280,8 @@ def cmd_build(a):
     log("%s: %.2f MB (%.2f MB/s), %s" % (out_lanim, size / 1e6, rep["MB_per_s"], rep["hevc_profile_level"]))
 
     # 6. preverba: branje, dekodiranje, napaka kodeka v vrstnem redu plugina
-    rep["check"] = verify(out_lanim, out_lpack, work, sources=sources, comp=comp, metas=metas)
+    rep["check"] = verify(out_lanim, out_lpack, work, sources=sources, comp=comp, metas=metas) if a.pack_scale == 1 else \
+        verify(out_lanim, out_lpack, work)
     rep["seconds"] = round(time.time() - t_start, 1)
     rep["peak_mb"] = round(C.peak_mb())
     LF.dump_json(os.path.join(work, "report.json"), rep)
@@ -403,14 +417,15 @@ def cmd_compare_plugin(a):
     try:
         D = LF.decode_frames(lan, dec_path)
         sub = hd["chroma"] == 420
-        anim_px = np.zeros((H, W), bool)
         for k in [int(x) for x in a.frames.split(",")]:
-            raw = np.fromfile(os.path.join(a.rawdir, "frame_%d.f16" % k), "<f2").reshape(H, W, 4)[::-1, :, :3].astype(np.float32)
-            exp = srgb_encode(LP.sum_frame(dcs, ebl, (D[0][k], D[1][k], D[2][k]), sub, hd["dead_zone"]))
-            stat = srgb_encode(sum(dcs.values()))
+            Ho, Wo = H * a.scale, W * a.scale
+            raw = np.fromfile(os.path.join(a.rawdir, "frame_%d.f16" % k), "<f2").reshape(Ho, Wo, 4)[::-1, :, :3].astype(np.float32)
+            # izhod vecji od paketa: plugin animirano vsoto izracuna v locljivosti paketa in jo enkrat poveca (bilinearno)
+            up = (lambda x: C.resize(x, Ho, Wo, "bil")) if a.scale != 1 else (lambda x: x)
+            exp = srgb_encode(up(LP.sum_frame(dcs, ebl, (D[0][k], D[1][k], D[2][k]), sub, hd["dead_zone"])))
+            stat = srgb_encode(up(sum(dcs.values())))
             d = np.abs(raw - exp)
             moving = np.abs(exp - stat).max(axis=-1) > 0
-            anim_px |= moving
             rep["frames"][k] = {"mean_abs_err": round(float(d.mean()), 6), "max_abs_err": round(float(d.max()), 5),
                                 "p99_99_abs_err": round(float(np.percentile(d.max(axis=-1), 99.99)), 5),
                                 "moving_frac": round(float(moving.mean()), 4),
@@ -471,6 +486,7 @@ def main():
     b.add_argument("--groups", required=True, help="groups.json ali scene.json (verify_passes.py)")
     b.add_argument("--ratio-passes", default="", help="passi z odbojem zunaj jedra (npr. flag_up,flag_down)")
     b.add_argument("--anim-passes", default="", help="samo ti passi so animirani (privzeto vsi z gibanjem)")
+    b.add_argument("--pack-scale", type=int, default=1, help="test 4K: paket N-krat vecji od renderja (DC povecan)")
     b.add_argument("--out", required=True)
     b.add_argument("--work", required=True)
     b.add_argument("--fps", type=int, default=30)
@@ -490,6 +506,7 @@ def main():
     cp.add_argument("--work", required=True)
     cp.add_argument("--max-mean", type=float, default=0.001)
     cp.add_argument("--max-abs", type=float, default=0.01)
+    cp.add_argument("--scale", type=int, default=1, help="izhod = paket x scale (dvoprehodna animacija)")
     cp.add_argument("--limit-mb", type=int, default=5500)
     d = sp.add_parser("decode")
     d.add_argument("lanim")

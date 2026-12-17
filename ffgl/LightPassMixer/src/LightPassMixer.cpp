@@ -158,15 +158,33 @@ float deadZone( float c )
 	return abs( c - 512.0 ) <= uDeadZone ? 512.0 : c;
 }
 
+// 1. prehod dvoprehodnega izrisa (ANIM_SUM) tece v locljivosti paketa: en fragment = en teksel (texelFetch, kot
+// staticna vsota), sicer vzorcenje z linearnim filtrom pri vUV (kot kMixMain)
+#ifdef ANIM_SUM
+vec3 passAt( sampler2DArray t, float layer )
+{
+	return texelFetch( t, ivec3( ivec2( gl_FragCoord.xy ), int( layer ) ), 0 ).rgb;
+}
+#else
+vec3 passAt( sampler2DArray t, float layer )
+{
+	return texture( t, vec3( vUV, layer ) ).rgb;
+}
+#endif
+
 void main()
 {
+#ifdef ANIM_SUM
+	vec2 pk  = vec2( gl_FragCoord.x, uPackSize.y - gl_FragCoord.y );
+#else
 	vec2 pk  = vec2( vUV.x, 1.0 - vUV.y ) * uPackSize;
+#endif
 	vec3 acc = vec3( 0.0 );
 	for( int i = 0; i < uAnimCount; ++i )
 	{
 		vec4 L   = uAnimLights[ i ];
 		int l    = int( L.w );
-		vec3 dc  = texture( uPasses, vec3( vUV, L.w ) ).rgb;
+		vec3 dc  = passAt( uPasses, L.w );
 		vec4 cv  = uLayerCurve[ l ];
 		vec3 o   = dc;
 		int r0   = int( cv.z );
@@ -213,13 +231,16 @@ void main()
 	for( int i = 0; i < uCount; ++i )
 	{
 		vec4 L = uLights[ i ];
-		acc += L.rgb * texture( uPasses, vec3( vUV, L.w ) ).rgb;
+		acc += L.rgb * passAt( uPasses, L.w );
 	}
 	for( int i = 0; i < uPrevCount; ++i )
 	{
 		vec4 L = uPrevLights[ i ];
-		acc += L.rgb * texture( uPrev, vec3( vUV, L.w ) ).rgb;
+		acc += L.rgb * passAt( uPrev, L.w );
 	}
+#ifdef ANIM_SUM
+	fragColor = vec4( acc, 1.0 );// 1. prehod dvoprehodnega izrisa: vsota v locljivosti paketa (izhod v 2. prehodu)
+#else
 	if( uSoft != 0 )
 		acc = softShoulder( acc );
 	vec3 outc = srgbEncode( acc );
@@ -229,9 +250,14 @@ void main()
 		outc += ( hash12( q ) + hash12( q + uvec2( 7919u, 104729u ) ) - 1.0 ) * uDither;
 	}
 	fragColor = vec4( outc, 1.0 );
+#endif
 }
 )GLSL";
 static const char* const kAnimFragmentShader[] = { kAnimDecl, kOutputHelpers, kAnimMain };
+// Ko je izhod vecji od paketa (npr. 1080p paket na 4K): animirana vsota v locljivosti paketa v vmesno teksturo
+// dvoprehodnega mesanja, nato isti 2. prehod kot pri staticnem dvoprehodnem mesanju (ena povecava, tonemap, dither).
+// Krivulja se racuna na tekslih paketa (kot v orodju), ne na ze interpoliranem DC (odloceno 17. 12. 2026).
+static const char* const kAnimSumFragmentShader[] = { kAnimDecl, "#define ANIM_SUM 1\n", kOutputHelpers, kAnimMain };
 
 // Dvoprehodno mesanje, 1. prehod: vsota prizganih passov v locljivosti paketa (en fragment = en tekstel,
 // texelFetch brez filtriranja), v vmesno teksturo RGBA32F. Linearno filtriranje je linearno, zato je
@@ -839,7 +865,9 @@ FFResult LightPassMixer::DeInitGL()
 	sumProgram = upProgram = 0;
 	if( animProgram )
 		glDeleteProgram( animProgram );
-	animProgram = 0;
+	if( animSumProgram )
+		glDeleteProgram( animSumProgram );
+	animProgram = animSumProgram = 0;
 	if( program )
 		glDeleteProgram( program );
 	if( copyProgram )
@@ -1451,10 +1479,12 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	// Nova slicica loopa pri mirnih lucih, ki bo vidna tudi naslednji izhodni frame (gostitelj hitrejsi od loopa,
 	// npr. 60 fps pri 30 fps loopu): narisemo jo naravnost v predpomnilnik, naslednji frame je samo kopija
 	const bool animToCache = !same && lightsSame && animFrame >= 0 && animRepeat;
-	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev (animiran izris je
-	// vedno enoprehoden)
+	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev. Animiran izris gre
+	// dvoprehodno, ko je izhod vsaj 1,5-krat vecji od paketa (krivulja na tekslih paketa, nato ena povecava); ce stanje
+	// gostitelja (blend, scissor, maska) ali vmesna tekstura tega ne dopusca, enoprehodno (krivulja na interpoliranem
+	// DC: na ostrih robovih rahlo drugacna slika, glej README)
 	OutputTarget out;
-	twoPassNow = UpdateMixTarget( ( !same || !cacheValid ) && animFrame < 0, count, same ? 0 : prevCount, nowSec, out );
+	twoPassNow = UpdateMixTarget( !same || !cacheValid || animToCache, count, same ? 0 : prevCount, nowSec, out, animFrame >= 0 && animSumProgram != 0 );
 	if( animToCache )
 	{
 		lastAnimFrame = animFrame;
@@ -1669,27 +1699,45 @@ void LightPassMixer::DrawScene( int count, int prevCount, int soft, float dither
 								GLuint texC, float offX, float offY )
 {
 	if( animFrame >= 0 )
-		DrawAnimPasses( prevCount, soft, dither, texY, texC, offX, offY );
+		DrawAnimPasses( prevCount, soft, dither, texY, texC, out, offX, offY );
 	else
 		DrawPasses( count, prevCount, soft, dither, out, offX, offY );
 }
 
-// Animiran izris (en prehod, v trenutni FBO in viewport): animirani sloji z ostankom iz atlasa, ostali kot v4.1
-void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, float offX, float offY )
+void LightPassMixer::SetAnimUniforms( GLuint prog, int prevCount, int soft, float dither, float offX, float offY )
 {
-	glUseProgram( animProgram );
+	// lokacije so v obeh programih enake po imenu; animProgram ima svoje predpomnjene, animSumProgram jih ne potrebuje
+	const bool sum = prog == animSumProgram;
+	glUseProgram( prog );
 	if( animCount > 0 )
-		glUniform4fv( locAnimLights, animCount, animData );
+		glUniform4fv( sum ? locSumAnimLights : locAnimLights, animCount, animData );
 	if( staticCount > 0 )
-		glUniform4fv( locAnimStatic, staticCount, staticData );
+		glUniform4fv( sum ? locSumAnimStatic : locAnimStatic, staticCount, staticData );
 	if( prevCount > 0 )
-		glUniform4fv( locAnimPrevLights, prevCount, prevData );
-	glUniform1i( locAnimCount, animCount );
-	glUniform1i( locAnimStaticCount, staticCount );
-	glUniform1i( locAnimPrevCount, prevCount );
-	glUniform1i( locAnimSoft, soft );
-	glUniform1f( locAnimDither, dither );
-	glUniform2f( locAnimFragOffset, offX, offY );
+		glUniform4fv( sum ? locSumAnimPrevLights : locAnimPrevLights, prevCount, prevData );
+	glUniform1i( sum ? locSumAnimCount : locAnimCount, animCount );
+	glUniform1i( sum ? locSumAnimStaticCount : locAnimStaticCount, staticCount );
+	glUniform1i( sum ? locSumAnimPrevCount : locAnimPrevCount, prevCount );
+	if( !sum )
+	{
+		glUniform1i( locAnimSoft, soft );
+		glUniform1f( locAnimDither, dither );
+		glUniform2f( locAnimFragOffset, offX, offY );
+	}
+}
+
+// Animiran izris: enoprehodno v trenutni FBO in viewport, ali (izhod vecji od paketa, twoPassNow) vsota v vmesno
+// teksturo v locljivosti paketa in 2. prehod (povecava, tonemap, dither) v cilj out
+void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, const OutputTarget& out, float offX, float offY )
+{
+	const bool twoPass = twoPassNow && animSumProgram && mix && scene && lastTex == scene->tex && mix->w == scene->width &&
+						 mix->h == scene->height && ( prevCount == 0 || ( prevScene->width == mix->w && prevScene->height == mix->h ) );
+	if( twoPass )
+	{
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, mix->fbo );
+		glViewport( 0, 0, mix->w, mix->h );// 1. prehod prepise vso vmesno teksturo
+	}
+	SetAnimUniforms( twoPass ? animSumProgram : animProgram, prevCount, soft, dither, offX, offY );
 	glActiveTexture( GL_TEXTURE3 );
 	glBindTexture( GL_TEXTURE_RECTANGLE, texC );
 	glActiveTexture( GL_TEXTURE2 );
@@ -1701,8 +1749,6 @@ void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLui
 	glBindTexture( GL_TEXTURE_2D_ARRAY, lastTex );
 	glBindVertexArray( vao );
 	glDrawArrays( GL_TRIANGLES, 0, 3 );
-	glBindVertexArray( 0 );
-	// privzeto stanje, kot zahteva FFGL
 	glActiveTexture( GL_TEXTURE3 );
 	glBindTexture( GL_TEXTURE_RECTANGLE, 0 );
 	glActiveTexture( GL_TEXTURE2 );
@@ -1711,6 +1757,22 @@ void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLui
 	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
 	glActiveTexture( GL_TEXTURE0 );
 	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+	if( twoPass )
+	{
+		// 2. prehod: nazaj v cilj (hostov FBO ali predpomnilnik), vsota se poveca enkrat (kot DrawPasses)
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, out.fbo );
+		glViewport( out.x, out.y, out.w, out.h );
+		glUseProgram( upProgram );
+		glUniform1i( locUpSoft, soft );
+		glUniform1f( locUpDither, dither );
+		glUniform2f( locUpFragOffset, offX, offY );
+		glBindTexture( GL_TEXTURE_2D, mix->tex );
+		glDrawArrays( GL_TRIANGLES, 0, 3 );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+		++g_statTwoPass;
+	}
+	// privzeto stanje, kot zahteva FFGL
+	glBindVertexArray( 0 );
 	glUseProgram( 0 );
 }
 // PERF-HOT-END
@@ -1967,19 +2029,43 @@ bool LightPassMixer::LoopReady( std::string& why )
 		locAnimDither      = glGetUniformLocation( animProgram, "uDither" );
 		locAnimFragOffset  = glGetUniformLocation( animProgram, "uFragOffset" );
 	}
-	glUseProgram( animProgram );
-	glUniform1i( glGetUniformLocation( animProgram, "uPasses" ), 0 );
-	glUniform1i( glGetUniformLocation( animProgram, "uPrev" ), 1 );
-	glUniform1i( glGetUniformLocation( animProgram, "uAtlasY" ), 2 );
-	glUniform1i( glGetUniformLocation( animProgram, "uAtlasC" ), 3 );
-	glUniform4fv( glGetUniformLocation( animProgram, "uLayerCurve" ), kMaxLayers, curve.data() );
-	glUniform4fv( glGetUniformLocation( animProgram, "uLayerRatio" ), kMaxLayers, ratio.data() );
-	glUniform4fv( glGetUniformLocation( animProgram, "uRectBox" ), n, box.data() );
-	glUniform4fv( glGetUniformLocation( animProgram, "uRectXf" ), n, xf.data() );
-	glUniform4fv( glGetUniformLocation( animProgram, "uRectOff" ), n, off.data() );
-	glUniform2f( glGetUniformLocation( animProgram, "uPackSize" ), (float)scene->width, (float)scene->height );
-	glUniform1f( glGetUniformLocation( animProgram, "uChromaScale" ), li.chroma == 420 ? 0.5f : 1.0f );
-	glUniform1f( glGetUniformLocation( animProgram, "uDeadZone" ), li.deadZone );
+	if( !animSumProgram && !animSumFailed )
+	{
+		// neobvezno: brez njega animacija ostane enoprehodna (tudi pri povecavi)
+		animSumProgram = LinkProgram( kVertexShader, kAnimSumFragmentShader, 4 );
+		if( !animSumProgram )
+		{
+			animSumFailed = true;
+			FFGLLog::LogToHost( "Planet6 LightPassMixer: two-pass animation shader failed, animated loops draw in one pass" );
+		}
+		else
+		{
+			locSumAnimLights      = glGetUniformLocation( animSumProgram, "uAnimLights" );
+			locSumAnimCount       = glGetUniformLocation( animSumProgram, "uAnimCount" );
+			locSumAnimStatic      = glGetUniformLocation( animSumProgram, "uLights" );
+			locSumAnimStaticCount = glGetUniformLocation( animSumProgram, "uCount" );
+			locSumAnimPrevLights  = glGetUniformLocation( animSumProgram, "uPrevLights" );
+			locSumAnimPrevCount   = glGetUniformLocation( animSumProgram, "uPrevCount" );
+		}
+	}
+	for( GLuint prog : { animProgram, animSumProgram } )
+	{
+		if( !prog )
+			continue;
+		glUseProgram( prog );
+		glUniform1i( glGetUniformLocation( prog, "uPasses" ), 0 );
+		glUniform1i( glGetUniformLocation( prog, "uPrev" ), 1 );
+		glUniform1i( glGetUniformLocation( prog, "uAtlasY" ), 2 );
+		glUniform1i( glGetUniformLocation( prog, "uAtlasC" ), 3 );
+		glUniform4fv( glGetUniformLocation( prog, "uLayerCurve" ), kMaxLayers, curve.data() );
+		glUniform4fv( glGetUniformLocation( prog, "uLayerRatio" ), kMaxLayers, ratio.data() );
+		glUniform4fv( glGetUniformLocation( prog, "uRectBox" ), n, box.data() );
+		glUniform4fv( glGetUniformLocation( prog, "uRectXf" ), n, xf.data() );
+		glUniform4fv( glGetUniformLocation( prog, "uRectOff" ), n, off.data() );
+		glUniform2f( glGetUniformLocation( prog, "uPackSize" ), (float)scene->width, (float)scene->height );
+		glUniform1f( glGetUniformLocation( prog, "uChromaScale" ), li.chroma == 420 ? 0.5f : 1.0f );
+		glUniform1f( glGetUniformLocation( prog, "uDeadZone" ), li.deadZone );
+	}
 	glUseProgram( 0 );
 	return true;
 }
@@ -2018,7 +2104,7 @@ bool LightPassMixer::HostStateAllowsTwoPass( OutputTarget& out )
 // teksturo alocira ob prvi rabi (hladno) in jo sprosti takoj, ko geometrija ne ustreza vec (druga scena
 // ali velikost), oziroma po kMixIdleSec brez rabe (miren look, premalo prizganih passov). Preverja se
 // samo, ko klip rise: klip, ki ne rise vec, obdrzi referenco, dokler spet ne rise ali do DeInitGL.
-bool LightPassMixer::UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out )
+bool LightPassMixer::UpdateMixTarget( bool drawNow, int count, int prevCount, double nowSec, OutputTarget& out, bool anim )
 {
 	const int mode         = g_testTwoPass.load( std::memory_order_relaxed );
 	const long long outPx  = (long long)currentViewport.width * (long long)currentViewport.height;
@@ -2026,7 +2112,9 @@ bool LightPassMixer::UpdateMixTarget( bool drawNow, int count, int prevCount, do
 	const bool fits        = scene && mode != 0 && outPx > packPx && !( scene->width == mixFailW && scene->height == mixFailH );
 	const int lit          = count + prevCount;
 	// poceni pogoji najprej, GL poizvedbe (HostStateAllowsTwoPass) zadnje
-	const bool use = fits && drawNow && ( mode == 1 ? lit > 0 : TwoPassPays( outPx, packPx, lit ) ) &&
+	// animiran izris: dvoprehodno, ko ima izhod vsaj 1,5-krat vec pikslov od paketa (pri skoraj enaki velikosti dodaten
+	// prehod in vmesna tekstura nista smiselna); staticen: prag TwoPassPays
+	const bool use = fits && drawNow && ( anim ? outPx * 2 >= packPx * 3 : ( mode == 1 ? lit > 0 : TwoPassPays( outPx, packPx, lit ) ) ) &&
 					 ( prevCount == 0 || ( prevScene->width == scene->width && prevScene->height == scene->height ) ) &&
 					 HostStateAllowsTwoPass( out );
 	if( use )
