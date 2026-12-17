@@ -113,3 +113,4 @@
 112|Exposure|10|0|-4|4|Output|v
 113|Tonemap|11|0|0|1|Output|v
 114|Dither|0|1|0|1|Output|v
+115|Loop Sync|11|0|0|1|Output|v

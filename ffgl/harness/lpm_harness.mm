@@ -37,6 +37,9 @@
 //   lpm_harness animpaced <bundle> <lpack> <W> <H> <fps> <seconds>
 //        mirne luci, izris v taktu gostitelja (fps), cas frame-a z glFinish (povprecje, p95): strosek animiranega
 //        loopa v realnem casu (pri 60 fps vsak drugi frame kopija predpomnilnika)
+//   lpm_harness animbeat <bundle> <lpack> <sync 1..6> <bpm> <seconds>
+//        Loop Sync na takt (P5): izhod 60 fps v realnem casu, simuliran takt gostitelja; zahtevana slicica sledi
+//        udarcem (hitrost loopa), prikazana = zahtevana, skok faze takta (+0,37 s) pride na pravo slicico
 //   lpm_harness loadbench <bundle> <lpackA> <lpackB> [W H dynamic fps]
 //        nalaganje in menjava scene pri danem fps (privzeto 60, kot Arena): najdaljsi frame (CPU + GPU, z glFinish)
 //        med prvim nalaganjem scene A, med menjavo na B (do konca pretapljanja) in poraba pomnilnika
@@ -3024,12 +3027,98 @@ static int AnimPaced( const char* bundle, const char* lpack, int w, int h, int f
 	return 0;
 }
 
+static int AnimBeat( const char* bundle, const char* lpack, int sync, float bpm, double seconds )
+{
+	if( sync < 1 || sync > 6 )
+	{
+		fprintf( stderr, "sync must be 1..6\n" );
+		return 2;
+	}
+	// stevilo slicic iz .lanim ob paketu
+	std::string la = lpack;
+	if( la.size() > 6 && la.compare( la.size() - 6, 6, ".lpack" ) == 0 )
+		la.resize( la.size() - 6 );
+	lpm::LanimFile lf;
+	std::string lerr;
+	if( !lf.Open( la + ".lanim", lerr ) )
+	{
+		fprintf( stderr, "lanim: %s\n", lerr.c_str() );
+		return 2;
+	}
+	const int N = lf.Info().frames;
+	lf.Close();
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	auto want = (int ( * )())dlsym( g_bundle, "LpmTestLoopWant" );
+	if( !want || !g_loopStatus )
+		return 2;
+	Plugin pl;
+	if( !InitPlugin( pl, 540, 960 ) )
+		return 2;
+	Target t;
+	t.Create( 540, 960 );
+	pl.SetF( "Loop", 1.0f );
+	pl.SetF( "Loop Sync", (float)sync );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	g_simTime = 0.0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+		return 2;
+	static const double kBeats[] = { 0, 0.5, 1, 2, 4, 8, 16 };
+	g_simTime = 0.0;// ura od zacetka meritve z BPM testa (nalaganje je teklo s 128 BPM)
+	int f = -1, players = 0, th = 0, se = 0;
+	long wrong = 0, steady = 0, advanced = 0, jumpFrames = -1;
+	int lastWant = -1;
+	double simStart = -1;
+	const int total = (int)( seconds * 60 );
+	const int jumpAt = total / 2;
+	const auto t0 = Clock::now();
+	for( int i = 0; i < total; ++i )
+	{
+		const auto due = t0 + std::chrono::microseconds( (long long)i * 1000000 / 60 );
+		while( Clock::now() < due )
+			usleep( 200 );
+		if( i == jumpAt )
+			g_simTime += 0.37;// skok faze takta (resinhronizacija gostitelja)
+		Frame( pl, t, bpm );
+		glFlush();
+		LoopStatus( f, players, th, se );
+		const int w = want();
+		if( w < 0 )
+			continue;
+		if( simStart < 0 )
+			simStart = g_simTime;
+		if( lastWant >= 0 && i != jumpAt )
+			advanced += ( w - lastWant + N ) % N;
+		lastWant = w;
+		if( i > 30 && i < jumpAt )
+		{
+			++steady;
+			wrong += f != w;
+			if( f != w && getenv( "LPM_TRACE" ) )
+				fprintf( stderr, "TRACE i=%d want=%d shown=%d sim=%.4f\n", i, w, f, g_simTime );
+		}
+		if( i >= jumpAt && jumpFrames < 0 && f == w )
+			jumpFrames = i - jumpAt;
+	}
+	// pricakovan premik zahtev: (cas simulacije brez skoka) x BPM / 60 / dolzina loopa x stevilo slicic
+	const double expected = ( g_simTime - simStart - 0.37 ) * bpm / 60.0 / kBeats[ sync ] * N;
+	printf( "{\"mode\":\"animbeat\",\"sync\":%d,\"bpm\":%.1f,\"steady_frames\":%ld,\"shown_not_wanted\":%ld,\"want_advanced\":%ld,"
+			"\"want_expected\":%.1f,\"jump_frames_to_target\":%ld,\"sessions\":%d,\"fallback_logs\":%d}\n",
+			sync, bpm, steady, wrong, advanced, expected, jumpFrames, se, FallbackLogs() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	return 0;
+}
+
 int main( int argc, char** argv )
 {
 	@autoreleasepool
 	{
 		if( argc >= 2 && !strcmp( argv[ 1 ], "effects" ) )
 			return TestEffects();
+		if( argc >= 7 && !strcmp( argv[ 1 ], "animbeat" ) )
+			return AnimBeat( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), (float)atof( argv[ 5 ] ), atof( argv[ 6 ] ) );
 		if( argc >= 8 && !strcmp( argv[ 1 ], "animpaced" ) )
 			return AnimPaced( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), atoi( argv[ 5 ] ), atoi( argv[ 6 ] ), atof( argv[ 7 ] ) );
 		if( argc >= 6 && !strcmp( argv[ 1 ], "hashlooks" ) )

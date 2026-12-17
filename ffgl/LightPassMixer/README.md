@@ -108,7 +108,7 @@ A scene can move (a waving flag, a moving reflection) while every light stays li
 
 - The animated scene's `.lpack` holds the **time mean** of every pass (it plays like any static pack). Next to it, `<scene>.lanim` holds the moving part: per pass, the difference to the mean inside tight rectangles around the motion, as an all-intra HEVC 10-bit atlas (4:2:0 for the **soft** profile, 4:4:4 for **sharp**), bound to the pack by a SHA-256 of its pixels.
 - `Loop` (top block, on by default) plays it. The plugin decodes with one hardware VideoToolbox session per instance (only when a `.lanim` is found), zero-copy into GL (IOSurface), and mixes each animated pass as `DC + residual` in a separate shader; other passes, the output cache and the two-pass mix work as before. Any error (missing hardware decoder, damaged file, `.lanim` of another pack) logs one line and the scene stays static.
-- Clock: free-running at the loop's fps (BPM sync is planned).
+- Clock: `Loop Sync` Free plays the loop at its own fps; a beat length (1/2 beat to 4 bars) locks the whole loop to that many beats of the shared FX clock, so every clip and instance shows the same frame and a host phase jump lands on the right frame at once (every frame is a keyframe). The loop start is aligned to the clock's bar count since the clock started, not to the song's bar number. Clips of one scene should use the same `Loop Sync`: they share one decoder, and different settings make it alternate between frames. Instances of one scene share one decoder session; the session opens on the first lit animated pass and closes after 3 s without one.
 - Making one: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; full resolution for sharp, 75 % for soft), with the denoise guides kept. Then `blender/anim/lanim_tool.py build` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`, and `lanim_tool.py check` verifies a pair. Typical size: soft ~2 MB, sharp ~6.4 MB per loop second.
 - Tests: `lpm_harness lanim` (reader accepts good and rejects damaged files), `loopplayer` (cadence, codes, memory, faults), `hashlooks` (bit-identity of the static path), `animframes` with `lanim_tool.py compare-plugin` (accuracy against the tool's formula).
 
@@ -132,7 +132,7 @@ The panel is ordered **by function, not by group**: what you play is at the top 
 | `FX A`, `FX B` | `Form` (Chase, Wave, Pulse, Strobe, Ramp, Random), `Rate` (4 bars to 1/8 beat), `Size` %, `Phase` deg, `Width` %, `Dir` (Fwd, Back, Bounce, Out, In, Random), then 8 member toggles `G<n> FX A` |
 | `Color FX` | `Col Mode` (Static, Step, Fade), `Col Palette` (A-B, Rainbow, Fire, Ice, Neon, Sunset, Warm-Cool, RGB), `Col Rate`, `Col Phase` deg, `Col Size` %, `Color A` and `Color B` (RGB pickers), then 8 toggles `G<n> Col FX` |
 | `Flash` | 8 toggles `G<n> Flash` |
-| `Output` | `Exposure` EV, `Tonemap` (Clip / Soft), `Dither` |
+| `Output` | `Exposure` EV, `Tonemap` (Clip / Soft), `Dither`, `Loop Sync` (v4.2: Free, 1/2 beat, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars) |
 
 UI rules:
 - **Static names** (`G1 Dimmer`, `G3 FX A`, at most 16 characters) are what Arena stores and MIDI-maps. **Display names** follow the loaded scene: the dimmer and every toggle show the Blender group name (`Column LEDs`, without a suffix Arena would cut off); the colour row shows `Color`, because it sits directly under its dimmer.

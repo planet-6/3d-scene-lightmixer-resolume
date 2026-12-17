@@ -151,6 +151,10 @@ def main():
         check("anim idle (3 s without animated pass): players + threads + sessions", il.get("players", 1) + il.get("threads", 1) + il.get("sessions", 1), 0)
         rm = lanim_on.get("resume_ms")
         check("anim resume after idle (ms to first frame)", rm, 500.0, ok=rm is not None and 0 <= rm <= 500.0)
+        bt = res.get("anim_beat", {})
+        check("anim_beat.shown_not_wanted + fallback_logs", bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1), 0, ok=bt.get("steady_frames", 0) > 0 and bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1) == 0)
+        check("anim_beat.speed (|requested - expected| frames)", abs(bt.get("want_advanced", 0) - bt.get("want_expected", 1e9)), 3.0)
+        check("anim_beat.jump_frames_to_target", bt.get("jump_frames_to_target"), 3, ok=bt.get("jump_frames_to_target") is not None and 0 <= bt["jump_frames_to_target"] <= 3)
         b2 = res.get("anim_bench_2inst", {}).get("loop_running") or {}
         check("anim 2 instances: one shared decoder session", 0 if b2.get("sessions") == 1 and b2.get("players") == 1 else 1, 0)
         lp = lanim_off.get("blackout_loop", {})

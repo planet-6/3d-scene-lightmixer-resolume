@@ -501,21 +501,34 @@ struct LoopShare
 	int gen                 = 0;    // nova generacija ob vsakem novem predvajalniku (instance pripravijo tabele)
 	double start            = -1.0; // zacetek prostega teka (s), -1 = se ne tece
 	double lastUse          = 0.0;  // zadnji animiran izris katere koli instance (s)
-	double stamp            = -1.0; // cas zadnjega izracuna slicice (en izracun na izhodni frame)
-	int frame               = 0;
-	int next                = 0;
+	// En izracun slicice na izhodni frame za vse instance z istim Loop Sync (stanje po nacinu: instance scene z
+	// razlicnim Loop Sync zahtevajo razlicne slicice od istega dekoderja; priporoceno je enako nastavljeno)
+	struct Clock
+	{
+		double stamp      = -1.0;// cas izracuna (s)
+		double stampBeats = 0.0; // polozaj ure ob izracunu (beati)
+		double rate       = 2.0; // hitrost ure (beati na s), ocena iz zaporednih izracunov
+		int frame         = 0;
+		int next          = 0;
+	} clock[ 7 ];
 	bool announced          = false;
 	bool failLogged         = false;
 };
 static std::mutex g_loopMutex;
 static std::vector< std::unique_ptr< LoopShare > > g_loopShares;
 static const double kLoopIdleSec = 3.0;
+static const double kLoopSameFrameSec = 0.003;// klici instanc v tem razmiku so isti izhodni frame (en izracun)
+// Loop Sync: Free = lastni fps loopa (prosti tek), sicer cel loop traja toliko udarcev skupne ure (BeatClock)
+static const int kLoopSyncCount                         = 7;
+static const char* const kLoopSyncNames[ kLoopSyncCount ] = { "Free", "1/2 beat", "1 beat", "2 beats", "1 bar", "2 bars", "4 bars" };
+static const double kLoopSyncBeats[ kLoopSyncCount ]     = { 0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0 };
 
 // Samo za test (lpm_harness, prek dlsym), Arena tega ne klice: animiran loop. LpmTestSetLoopFrame(f >= 0)
 // zahteva slicico f (namesto proste ure), -1 = prosti tek. LpmTestLoopStatus: slicica zadnjega animiranega
 // izrisa (-1 = staticen), zivi predvajalniki, niti in seje dekoderja. LpmTestLoopFault: vbrizgana napaka.
 static std::atomic< int > g_testLoopFrame{ -1 };
 static std::atomic< int > g_statLoopFrame{ -1 };
+static std::atomic< int > g_statLoopWant{ -1 };// zahtevana slicica zadnjega animiranega izrisa
 extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestSetLoopFrame( int frame )
 {
 	g_testLoopFrame.store( frame, std::memory_order_relaxed );
@@ -526,6 +539,10 @@ extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestLoopStatus( 
 	*live     = lpm::LoopPlayer::LiveCount();
 	*threads  = lpm::LoopPlayer::ThreadCount();
 	*sessions = lpm::LoopPlayer::SessionCount();
+}
+extern "C" __attribute__( ( visibility( "default" ) ) ) int LpmTestLoopWant()
+{
+	return g_statLoopWant.load();
 }
 extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestLoopFault( int kind )
 {
@@ -712,6 +729,7 @@ LightPassMixer::LightPassMixer()
 	static const char* const kTonemapNames[] = { "Clip (Standard)", "Soft shoulder" };
 	AddOptionParam( OutId( O_TONEMAP ), "Tonemap", kTonemapNames, 2, 0 );
 	AddToggleParam( OutId( O_DITHER ), "Dither", true, nullptr );
+	AddOptionParam( OutId( O_LOOP_SYNC ), "Loop Sync", kLoopSyncNames, kLoopSyncCount, 0 );// v4.2, dodano na konec
 	for( unsigned int p = 0; p < O_COUNT; ++p )
 		SetParamGroup( OutId( p ), "Output" );
 }
@@ -1416,7 +1434,11 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	if( loopLive && animLit > 0 )
 		animFrame = AnimFrame( nowSec, gap, atlasY, atlasC, animRepeat );
 	if( loopKnown )
+	{
 		g_statLoopFrame.store( animFrame, std::memory_order_relaxed );
+		if( animFrame < 0 )
+			g_statLoopWant.store( -1, std::memory_order_relaxed );
+	}
 
 	// med pretapljanjem se slika spreminja vsak frame: brez predpomnilnika. Prav tako ne med prvim
 	// nalaganjem scene po pasovih, ko ni nobene prizgane luci na GPU (count 0: se noben cel sloj ali vse
@@ -1596,20 +1618,46 @@ int LightPassMixer::AnimFrame( double nowSec, double frameDt, GLuint& texY, GLui
 		frame = next = forced % li.frames;
 	else
 	{
-		// en izracun na izhodni frame za vse instance scene (iste zahteve, ena napoved naslednje)
-		if( sh->stamp < 0.0 || nowSec - sh->stamp > 0.001 || nowSec < sh->stamp )
+		// en izracun na izhodni frame za vse instance scene z istim nacinom (iste zahteve, ena napoved naslednje)
+		const int mode       = Clampi( (int)( V( OutId( O_LOOP_SYNC ) ) + 0.5f ), 0, kLoopSyncCount - 1 );
+		LoopShare::Clock& c  = sh->clock[ mode ];
+		if( c.stamp < 0.0 || nowSec - c.stamp > kLoopSameFrameSec || nowSec < c.stamp )
 		{
-			const double step = sh->stamp >= 0.0 && nowSec > sh->stamp ? nowSec - sh->stamp : frameDt;
-			const double t    = std::max( nowSec - sh->start, 0.0 ) * li.fps;
-			const double dt   = std::min( std::max( step, 1.0 / 240.0 ), 0.1 ) * li.fps;
-			sh->frame         = (int)std::fmod( t, (double)li.frames );
-			sh->next          = (int)std::fmod( t + dt, (double)li.frames );
-			sh->stamp         = nowSec;
+			const double step = c.stamp >= 0.0 && nowSec > c.stamp ? nowSec - c.stamp : frameDt;
+			const double dt   = std::min( std::max( step, 1.0 / 240.0 ), 0.1 );// trajanje izhodnega frame-a (ocena)
+			if( mode == 0 )
+			{
+				// prosti tek: cas od zacetka x fps
+				const double t = std::max( nowSec - sh->start, 0.0 ) * li.fps;
+				c.frame        = (int)std::fmod( t, (double)li.frames );
+				c.next         = (int)std::fmod( t + dt * li.fps, (double)li.frames );
+			}
+			else
+			{
+				// takt: polozaj v loopu = del udarcev skupne ure (vse instance in klipi na isti slicici); skok faze
+				// takta je takojsen skok na pravo slicico (vsaka slicica je I). Zacetek loopa je poravnan na stevec
+				// taktov ure (od zagona ure), ne na stevilko takta v pesmi. Naslednja: hitrost ure x trajanje frame-a.
+				const double L = kLoopSyncBeats[ mode ];
+				if( c.stamp >= 0.0 && step >= 1.0 / 240.0 && step <= 0.1 )
+				{
+					const double r = ( beats - c.stampBeats ) / step;
+					if( r > 0.0 && r < 40.0 )
+						c.rate = r;
+				}
+				const double u  = beats / L;
+				const double un = ( beats + c.rate * dt ) / L;
+				// +1e-4 slicice: tocno deljivi primeri (npr. 120 BPM, 1 beat, 60 fps) ne skacejo zaradi zaokrozevanja
+				c.frame = ( (int)( ( u - std::floor( u ) ) * li.frames + 1e-4 ) ) % li.frames;
+				c.next  = ( (int)( ( un - std::floor( un ) ) * li.frames + 1e-4 ) ) % li.frames;
+			}
+			c.stamp      = nowSec;
+			c.stampBeats = beats;
 		}
-		frame = sh->frame;
-		next  = sh->next;
+		frame = c.frame;
+		next  = c.next;
 	}
 	sh->lastUse = nowSec;
+	g_statLoopWant.store( frame, std::memory_order_relaxed );
 	int shown   = -1;
 	if( !loop->Acquire( frame, next, texY, texC, shown ) )
 		return -1;
@@ -1711,7 +1759,8 @@ void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 		{
 			lpm::LoopPlayer::Dispose( sh->player );// GL viri takoj (isti share group), nit in seja v niti za pospravljanje
 			sh->player = nullptr;
-			sh->stamp  = -1.0;
+			for( LoopShare::Clock& c : sh->clock )
+				c.stamp = -1.0;
 		}
 	LoopShare* sh = loopShare;
 	if( !sh->player )
@@ -1835,6 +1884,7 @@ void LightPassMixer::StopLoop()
 		}
 		loopShare = nullptr;
 		g_statLoopFrame.store( -1, std::memory_order_relaxed );
+		g_statLoopWant.store( -1, std::memory_order_relaxed );
 	}
 	loopLive    = false;
 	loopGen     = -1;

@@ -50,7 +50,7 @@ public:
 	//  3. skupina "FX A", "FX B": nastavitve efekta (+2 rezervni), nato 8 stikal clanstva
 	//  4. skupina "Color FX":    nastavitve barvnega FX, Color A in B (RGB, +2 rezervni), nato 8 stikal
 	//  5. skupina "Flash":       8 stikal (+1 rezervno)
-	//  6. skupina "Output":      Exposure, Tonemap, Dither (nove globalne nastavitve gredo na konec)
+	//  6. skupina "Output":      Exposure, Tonemap, Dither, Loop Sync (nove globalne nastavitve gredo na konec)
 	enum TopParam : unsigned int
 	{
 		P_SCENE = 0,
@@ -121,6 +121,7 @@ public:
 		O_EXPOSURE = 0,
 		O_TONEMAP,
 		O_DITHER,
+		O_LOOP_SYNC,// v4.2: Free (lastni fps loopa) ali dolzina loopa v taktu (1/2 beat ... 4 bars)
 		O_COUNT
 	};
 	static const unsigned int kStripBase = P_TOP_COUNT;

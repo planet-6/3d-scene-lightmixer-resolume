@@ -116,6 +116,8 @@ if [ -f "$ANIM/flag_soft.lanim" ] && [ -f "$ANIM/flag_sharp.lanim" ] && [ -f "$A
     rm -f "$TMP/ref_$p.yuv"
     "$H" bench "$REL" "$ANIM/flag_$p.lpack" 1080 1920 600 1 0 0 2>/dev/null | record anim_bench_$p || fail "no result for anim_bench_$p"
   done
+  # Loop Sync na takt: 1 beat pri 120 BPM (60 slicic loopa na sekundo pri 60 fps izhoda), skok faze takta
+  "$H" animbeat "$REL" "$ANIM/flag_soft.lpack" 2 120 3 2>/dev/null | record anim_beat || fail "no result for anim_beat"
   # dve instanci iste scene: en deljen predvajalnik (ena seja dekoderja)
   "$H" bench "$REL" "$ANIM/flag_soft.lpack" 1080 1920 300 2 0 0 2>/dev/null | record anim_bench_2inst || fail "no result for anim_bench_2inst"
 else
