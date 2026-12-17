@@ -1,14 +1,14 @@
 """
 Orodje za animirane loope LightPassMixer: iz renderjev scene naredi .lpack (casovno povprecje, DC) in .lanim
-(animiran ostanek) za profil ostri ali mehki. Staticni postopek (blender/export_pack.py) ostane nespremenjen.
+(animiran ostanek) za profil 75 ali 100 (odstotek locljivosti jedra). Staticni postopek (blender/export_pack.py) ostane nespremenjen.
 
-Renderji (vsak po docs/render_pipeline/README.md, render_loop.sh z EXTRA_PY, KEEP_GUIDES):
+Renderji (vsak z blender/render/render_loop.sh, EXTRA_PY, KEEP_GUIDES; vse skupaj naredi tools/make_loop.sh):
   --base   podloga: nekaj polnih slicic (npr. 5 enako razmaknjenih), z vodili v base/guides
-  --core   jedro: izrez okoli gibanja, VSAKA slicica loopa, animiran seed (ostri 100 %, mehki 75 %), z vodili
+  --core   jedro: izrez okoli gibanja, VSAKA slicica loopa, animiran seed (profil 100: 100 %, profil 75: 75 %), z vodili
   --scout  izvidnik: cela slika v 1/4 locljivosti, vsaka druga slicica (datoteke 0001, 0003, ... ob jedru 0001, 0002, ...)
 
 Zagon (Blenderjev Python):
-  python3.13 -I blender/anim/lanim_tool.py build --profile soft --base B --core C --scout S --crop 240,384,624,1104 \
+  python3.13 -I blender/anim/lanim_tool.py build --profile 75 --base B --core C --scout S --crop 240,384,624,1104 \
       --blend scena.blend --groups groups.json --ratio-passes flag_up,flag_down --out scena.lpack --work ZACASNA_MAPA
   python3.13 -I blender/anim/lanim_tool.py check scena.lanim scena.lpack
   python3.13 -I blender/anim/lanim_tool.py selftest
@@ -32,7 +32,8 @@ import lanim_core as C  # noqa: E402
 import lanim_format as LF  # noqa: E402
 import lanim_preview as LP  # noqa: E402
 
-PROFILES = {"soft": {"chroma": 420, "qp": 4}, "sharp": {"chroma": 444, "qp": 0}}
+# Profil = odstotek locljivosti jedra proti izrezu paketa: 75 (4:2:0, QP 4, ~2 MB/s) in 100 (4:4:4, QP 0, ~6,4 MB/s)
+PROFILES = {"75": {"chroma": 420, "qp": 4, "scale": 0.75}, "100": {"chroma": 444, "qp": 0, "scale": 1.0}}
 DATA_ALIGN = 4096
 
 
@@ -112,7 +113,7 @@ def lpack_dc(path, info):
 
 # ---------------------------------------------------------------- build
 def auto_band_rows(nf, w, budget_mb=3000):
-    """Visina pasu (vrstice jedra) za sestavo, da vrh procesa ostane pod budget_mb. Meritev (mehki, 150 slicic,
+    """Visina pasu (vrstice jedra) za sestavo, da vrh procesa ostane pod budget_mb. Meritev (profil 75, 150 slicic,
     jedro sirine 468 px): ~0,9 GB osnova in ~140 B na piksel slicice v pasu z robom 2 x 48 vrstic (tu z rezervo 180 B).
     Izhod je bit-identicen za vsako visino pasu (preverjeno 256, 128, 64), vpliva samo na pomnilnik in cas.
     Kratki loopi (30 slicic) ostanejo pri 256."""
@@ -165,6 +166,9 @@ def cmd_build(a):
     cw, ch = C.image_size(cf[0], layers[0])
     if abs(cw / float(wf) - ch / float(hf)) > 1e-6 or cw > wf:
         raise SystemExit("jedro %dx%d ne ustreza izrezu %dx%d (enako merilo v obeh smereh, najvec 100 %%)" % (cw, ch, wf, hf))
+    if abs(cw / float(wf) - prof["scale"]) > 0.01:
+        raise SystemExit("--profile %s pricakuje jedro pri %s %% izreza, jedro je pri %.0f %% (%dx%d za izrez %dx%d)"
+                         % (a.profile, a.profile, 100.0 * cw / wf, cw, ch, wf, hf))
     bands = LC.Bands(nf, a.fps)
     rep = {"profile": a.profile, "band_rows": a.band_rows, "frames": nf, "fps": a.fps, "crop": crop, "pack": [W, H], "layers": layers,
            "bands": {"k3": bands.k3, "hi": bands.hi, "noise": bands.noise}}
@@ -177,7 +181,7 @@ def cmd_build(a):
     # 1. DC: povprecja surovih slik in en denoise na pass
     dcin = os.path.join(work, "dc_in")
     if not os.path.exists(os.path.join(dcin, "dc_inputs.json")):
-        LC.write_dc_inputs(a.base, a.core, crop, a.profile == "sharp", layers, dcin, log)
+        LC.write_dc_inputs(a.base, a.core, crop, a.profile == "100", layers, dcin, log)
     den = os.path.join(work, "dc_den")
     LC.run_denoise(a.blend, dcin, layers, den, a.limit_mb, os.path.join(work, "denoise.log"), log)
     log("DC pripravljen, vrh %.0f MB" % C.peak_mb())

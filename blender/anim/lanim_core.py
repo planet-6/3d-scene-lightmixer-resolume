@@ -3,7 +3,7 @@ Skupne funkcije orodja za animirane loope (.lanim): branje EXR, RGB9E5, krivulja
 spreminjanje velikosti, prostorski filtri, varovalo pomnilnika.
 
 Tece v Blenderjevem Pythonu (numpy, OpenImageIO), brez bpy. Vse konvencije so enake kot v pluginu
-(ffgl/LightPassMixer/src) in v raziskavi (docs/animirani-loopi-raziskava.md, rezultati 7 do 17):
+(ffgl/LightPassMixer/src) in v raziskavi animiranih loopov (rezultati 7 do 17):
   - slike so (vrstice, stolpci, kanali), vrstica 0 = VRH slike (EXR); paket .lpack ima vrstice od spodaj,
     zato orodje pri pisanju paketa vrstice obrne;
   - ostanek je "razlika krivulje": E = f(A) - f(DC), f(x) = (x / peak)^(1 / 2,4), koda = 512 + 511 * E / Emax;

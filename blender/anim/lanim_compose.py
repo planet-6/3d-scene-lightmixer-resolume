@@ -2,14 +2,14 @@
 Sestava animiranega loopa iz renderjev (izvidnik, podloga, jedro) v kode ostanka po passih.
 
 Postopek (raziskava, rezultati 7, 12, 13, 17; NACRT.md):
-  1. DC (casovno povprecje) na pass: povprecje surovih slik podlage (ostri: se jedro, zlito s kosinusnim
+  1. DC (casovno povprecje) na pass: povprecje surovih slik podlage (profil 100: se jedro, zlito s kosinusnim
      prehodom 32 px od roba izreza), en denoise (OIDN v kompozitorju scene) na pass.
   2. Maska gibanja na blokih 8 px (pri merilu jedra s: round(8 s)): harmoniki 1..3 Hz proti 12..15 Hz,
      vidno nad 0,5 kode, osamljeni bloki ven (v oknu 3 x 3 vsaj 3), razsiritev za 2 bloka.
   3. Robni pas E30: pomembni harmoniki 4..12 Hz po pikslu, razsirjeno, znotraj razsirjene maske.
   4. Model: vsi harmoniki z Wienerjevim krcenjem (1..3 Hz moc zglajena 5 x 5, visji 3 x 3), samo v obmocju
-     gibanja; v E30 mehki casovni filter [1 2 1] / 4, ostri tocne slicice.
-  5. Ostanek: A(t) = max(0, DC2h + m (AC(t) + povprecje - DC2h)), DC2 = RGB9E5(DC), mehki v robnem pasu iz
+     gibanja; v E30 profil 75 casovni filter [1 2 1] / 4, profil 100 tocne slicice.
+  5. Ostanek: A(t) = max(0, DC2h + m (AC(t) + povprecje - DC2h)), DC2 = RGB9E5(DC), profil 75 v robnem pasu iz
      povecanega povprecja jedra; razlika krivulje E = f(A) - f(DC2h), koda = 512 + 511 E / Emax.
 Vse prostorske operacije tecejo v pasovih vrstic z robom (pomnilnik ne raste s stevilom slicic toliko,
 kot bi pri celi sliki). Harmoniki so podani v Hz (1 s loop pri 30 fps = indeksi iz raziskave).
@@ -213,7 +213,7 @@ def compose_pass(name, core_files, dc_crop, profile, bands, work, band_rows=256,
     if not M.any():
         meta["static"] = True
         return {"DC2": DC2, "meta": meta, "m": None}
-    sub = profile == "soft"
+    sub = profile == "75"                                 # profil 75: kroma 4:2:0, profil 100: 4:4:4
     g = C.gcd(h, HF)
     uc, uf = h // g, HF // g                               # pas vrstic: uc vrstic jedra = uf vrstic paketa
     rows = max(uc, (band_rows // uc) * uc)
@@ -262,7 +262,7 @@ def compose_pass(name, core_files, dc_crop, profile, bands, work, band_rows=256,
         dx = np.clip(np.minimum(j, w - j) / (32.0 * sc), 0, 1)
         ramp = ((0.5 - 0.5 * np.cos(np.pi * dy))[:, None] * (0.5 - 0.5 * np.cos(np.pi * dx))[None, :]).astype(np.float32)
         m = np.clip(C.boxk(C.dilate(Mb, dil(16)).astype(np.float32), C.odd(33 * sc)), 0, 1) * ramp
-        # DC2: mehki v robnem pasu (E30 razsirjen 6 px, mehko 9 px) iz povecanega povprecja jedra
+        # DC2: profil 75 v robnem pasu (E30 razsirjen 6 px, mehko 9 px) iz povecanega povprecja jedra
         dcb = dc_crop[f0:f1]
         if sub:
             me = C.resize(np.clip(C.boxk(C.dilate(E30, dil(6)).astype(np.float32), C.odd(9 * sc)), 0, 1), f1 - f0, WF, "bil")[..., None]

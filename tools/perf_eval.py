@@ -157,7 +157,7 @@ def main():
         d = res.get("anim_accuracy_4k", {})
         check("anim_accuracy_4k.mean_abs_err (two-pass, vs formula upscaled)", d.get("mean_abs_err"), an["mean_abs_err"])
         check("anim_accuracy_4k.max_abs_err", d.get("max_abs_err"), an["max_abs_err"])
-        for lab, lim in (("anim_bench_4k", "frame_ratio_4k_soft"), ("anim_bench_4kpack", "frame_ratio_4kpack_soft")):
+        for lab, lim in (("anim_bench_4k", "frame_ratio_4k_75"), ("anim_bench_4kpack", "frame_ratio_4kpack_75")):
             b = res.get(lab)
             if b is None and lab == "anim_bench_4kpack":
                 continue
@@ -182,14 +182,14 @@ def main():
         check("anim 2 instances: one shared decoder session", 0 if b2.get("sessions") == 1 and b2.get("players") == 1 else 1, 0)
         lp = lanim_off.get("blackout_loop", {})
         check("anim Loop off: players + threads + sessions", lp.get("players", 1) + lp.get("threads", 1) + lp.get("sessions", 1), 0)
-        for lab in ("anim_frames_soft", "anim_frames_sharp", "anim_frames_debug"):
+        for lab in ("anim_frames_75", "anim_frames_100", "anim_frames_debug"):
             d = res.get(lab, {})
             check(lab + ".failed + fallback_logs", d.get("failed", 1) + d.get("fallback_logs", 1), 0)
-        for p in ("soft", "sharp"):
+        for p in ("75", "100"):
             d = res.get("anim_accuracy_" + p, {})
             check("anim_accuracy_%s.mean_abs_err (plugin vs tool formula)" % p, d.get("mean_abs_err"), an["mean_abs_err"])
             check("anim_accuracy_%s.max_abs_err" % p, d.get("max_abs_err"), an["max_abs_err"])
-        for p in ("soft", "sharp"):
+        for p in ("75", "100"):
             d = res.get("anim_player_" + p, {})
             check("anim_player_%s.warmup_ok" % p, 0 if d.get("warmup_ok") == 1 else 1, 0)
             check("anim_player_%s.late + shown_wrong + no_frame + decode_errors" % p,

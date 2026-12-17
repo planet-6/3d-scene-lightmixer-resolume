@@ -16,6 +16,19 @@ No Wire required.
 
 A bundle is one `.lpack` file: every light pass of one Blender scene, packed for the GPU, plus the group table the plugin shows as strips. The scripts in `blender/` work on your own saved `.blend`: they add only what the bundle needs, check the render and pack it. Scenes, renders and packs are not in git (see `.gitignore`).
 
+### Quick start: one command
+
+Set up the scene as in the next section and save it. Then run, from the repo root:
+
+```sh
+tools/make_pack.sh scene.blend                  # static pack, ~1 to 2 min for one frame
+tools/make_loop.sh scene.blend --profile 75     # animated loop (.lpack + .lanim), see "Animated loops"
+```
+
+`make_pack.sh` runs steps 1 to 4 below. It renders one frame the memory-safe way (`blender/render/render_loop.sh`), shows an image of the numbered lights and asks for the groups, then checks and exports the pack. It prints where the pack is (`lightpass/<scene>.lpack` next to the `.blend`). `--groups "Walls: 1-4 8-5; Ceiling: 9 10"` skips the question; `--frame N` picks the frame.
+
+The render step runs one Blender process per frame, on the GPU only, with a memory guard (6 GB per process by default, `--limit-mb`). A single Blender process that renders many frames leaks memory, so do not render loops with `blender -b -a`. `BLENDER=/path/to/Blender` selects another Blender.
+
 ### What you set up yourself
 
 The scripts do not touch any of this. Where the bundle depends on it, they stop with a message instead of changing it.
@@ -29,7 +42,7 @@ The scripts do not touch any of this. Where the bundle depends on it, they stop 
 - **GPU:** Preferences > System > Cycles Render Devices > Metal, plus Render Properties > Device > GPU Compute. Preferences belong to the Mac, not the `.blend`. Without Metal, Cycles silently renders on the CPU (much slower).
 - **Clamping off** (Light Paths > Clamping, both 0), so the passes add up exactly. `setup_passes.py` warns if it is on.
 - **Colour management:** any setting works. The pass EXR is always written as Linear Rec.709 (what the plugin expects), whatever the working space or view transform.
-- **Groups file (the strips in Arena):** `<blend name>.groups.json` next to the `.blend`. Each key is one strip (`G1` to `G8` in file order, at most 8, ASCII names); its list holds the strip's light groups in chase order, with every light group exactly once. Without the file, each light group is its own strip, which works only up to 8 light groups. To keep the same settings with another background of the same rig, use the same groups in the same order (see "Switching scenes").
+- **Groups file (the strips in Arena):** `<blend name>.groups.json` next to the `.blend`. `group_lights.py` (step 2b, part of `make_pack.sh`) writes it for you from an image of the numbered lights. Each key is one strip (`G1` to `G8` in file order, at most 8, ASCII names); its list holds the strip's light groups in chase order, with every light group exactly once. Without the file, each light group is its own strip, which works only up to 8 light groups. To keep the same settings with another background of the same rig, use the same groups in the same order (see "Switching scenes").
   ```json
   {"Column LEDs": ["col_L1", "col_L2", "col_L3"], "Statue": ["statue"], "Ambient": ["ambient"]}
   ```
@@ -115,11 +128,18 @@ On a failed load a running clip keeps its current scene (`(keeping the current s
 
 A scene can move (a waving flag, a moving reflection) while every light stays live-mixable. The static mode is unchanged: a `.lpack` without a `.lanim` next to it gets nothing extra (no thread, no decoder session, no memory, no work), and its output is bit-identical to v4.1.1.
 
-- The animated scene's `.lpack` holds the **time mean** of every pass (it plays like any static pack). Next to it, `<scene>.lanim` holds the moving part: per pass, the difference to the mean inside tight rectangles around the motion, as an all-intra HEVC 10-bit atlas (4:2:0 for the **soft** profile, 4:4:4 for **sharp**), bound to the pack by a SHA-256 of its pixels.
+- The animated scene's `.lpack` holds the **time mean** of every pass (it plays like any static pack). Next to it, `<scene>.lanim` holds the moving part: per pass, the difference to the mean inside tight rectangles around the motion, as an all-intra HEVC 10-bit atlas, bound to the pack by a SHA-256 of its pixels. The profile is named after the core render's resolution: **75** (core at 75 %, 4:2:0) or **100** (core at 100 %, 4:4:4).
 - `Loop` (top block, on by default) plays it. The plugin decodes with one hardware VideoToolbox session per instance (only when a `.lanim` is found), zero-copy into GL (IOSurface), and mixes each animated pass as `DC + residual` in a separate shader; other passes, the output cache and the two-pass mix work as before. Any error (missing hardware decoder, damaged file, `.lanim` of another pack) logs one line and the scene stays static.
 - Output larger than the pack (at least 1.5x the pixels, e.g. a 1080p pack in a 4K composition): animated passes are mixed at pack resolution and upscaled once (like the static two-pass mix), so the residual curve is applied on pack texels; 1080p pack in 4K costs about the same as the static scene. If the host GL state does not allow it (blend, scissor or colour mask set), it draws in one pass, which differs slightly on sharp edges.
 - Clock: `Loop Sync` Free plays the loop at its own fps; a beat length (1/2 beat to 4 bars) locks the whole loop to that many beats of the shared FX clock, so every clip and instance shows the same frame and a host phase jump lands on the right frame at once (every frame is a keyframe). The loop start is aligned to the clock's bar count since the clock started, not to the song's bar number. Clips of one scene should use the same `Loop Sync`: they share one decoder, and different settings make it alternate between frames. Instances of one scene share one decoder session; the session opens on the first lit animated pass and closes after 3 s without one.
-- Making one: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; full resolution for sharp, 75 % for soft), with the denoise guides kept. Then `blender/anim/lanim_tool.py build` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`, and `lanim_tool.py check` verifies a pair. Typical size: soft ~2 MB, sharp ~6.4 MB per loop second.
+- Making one: `tools/make_loop.sh scene.blend --profile 75` (or `100`). The scene must loop seamlessly from `frame_start` to `frame_end`, with an even number of frames (at least 30). The script:
+  1. renders a scout (whole frame at 25 %, every second frame) and finds the crop around the motion and the passes that reflect outside it (`blender/anim/lanim_plan.py`; image `lightpass/<scene>_<profile>_plan.png`: crop green, motion red, reflections yellow);
+  2. renders the first base and core frame, prints an estimate of GPU time and disk space, and asks before going on (`--yes` skips the question);
+  3. asks for the light groups (as in `make_pack.sh`), so you can leave during the long render;
+  4. renders the base (5 frames) and the core (every frame, crop only), builds and checks `lightpass/<scene>_<profile>.lpack` and `.lanim`.
+
+  A second run continues where it stopped: rendered frames are skipped. Each render folder keeps a stamp (frame range, resolution, render settings, crop); if it does not match, the script stops. After you change the scene itself (animation, lights, materials), run with `--fresh`, which deletes this profile's loop renders and plan first. Without a terminal, `--yes` and an existing `<scene>.groups.json` (or `--groups`) let it run unattended. Measured on the test scene (1080 x 1920, 13 passes, 5 s at 30 fps, profile 75): 68 min GPU, 8.4 GB of renders, 10 MB `.lanim`, about 10 min to build.
+- What the script does by hand: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; 75 % or 100 %, matching the profile), with the denoise guides kept. Then `blender/anim/lanim_tool.py build --profile 75` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`; it stops if the core resolution does not match the profile. `lanim_tool.py check` verifies a pair. Typical size: profile 75 ~2 MB, profile 100 ~6.4 MB per loop second.
 - Tests: `lpm_harness lanim` (reader accepts good and rejects damaged files), `loopplayer` (cadence, codes, memory, faults), `hashlooks` (bit-identity of the static path), `animframes` with `lanim_tool.py compare-plugin` (accuracy against the tool's formula).
 
 ## .lpack format (v1)

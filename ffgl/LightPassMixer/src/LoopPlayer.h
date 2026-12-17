@@ -92,7 +92,7 @@ public:
 	static int SessionCount();
 
 private:
-	// Vsak slot drzi eno dekodirano povrsino (mehki atlas ~8 MB, ostri 4:4:4 ~28 MB) in steje v pomnilnik
+	// Vsak slot drzi eno dekodirano povrsino (profil 75 atlas ~8 MB, profil 100 4:4:4 ~28 MB) in steje v pomnilnik
 	// dekoderja: toliko, kolikor je nujno: prikazana, naslednja (dekodirana vnaprej, dekodiranje 2 do 8 ms)
 	// in zamenjana, ki ostane se en klic Acquire in vsaj kRetireSec (naslednji izhodni frame: gostitelj je izris
 	// prejsnjega frame-a takrat ze poslal GPU, preden jo dekoder spet dobi). Cas, ker predvajalnik klice vec

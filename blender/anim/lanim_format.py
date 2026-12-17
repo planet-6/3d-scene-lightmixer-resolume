@@ -23,7 +23,7 @@ Glava (primer):
     lpack_sha256 <64 hex>          SHA-256 podatkov .lpack (od data_offset, vsi sloji): vezava na piksle DC
     frames 30
     fps 30
-    profile soft                   soft ali sharp (informativno)
+    profile 75                     75 ali 100: odstotek locljivosti jedra (informativno; v1 do 17. 12. 2026 soft ali sharp)
     codec hevc
     chroma 420                     420 ali 444
     bit_depth 10

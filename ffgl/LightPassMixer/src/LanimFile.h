@@ -2,7 +2,7 @@
 // Branje datoteke .lanim v1 (animiran ostanek poleg nespremenjenega .lpack). Format je opisan v
 // blender/anim/lanim_format.py. Uporablja jo samo animirana pot (LoopPlayer); staticen paket je ne odpre.
 //
-// Open prebere celo datoteko v RAM (stisnjen loop, mehki ~2 MB/s, ostri ~6,4 MB/s) in preveri vse:
+// Open prebere celo datoteko v RAM (stisnjen loop, profil 75 ~2 MB/s, profil 100 ~6,4 MB/s) in preveri vse:
 // SHA-256 glave in telesa, glavo, odmike, NAL enote parametrov in slicic, vnose (pravokotniki v atlasu).
 // Vezava na paket: CheckLpack primerja velikost, stevilo slojev in imena, VerifyLpackData pa SHA-256
 // podatkov .lpack (vsi sloji) z vrednostjo iz glave. Vse hladno, klice se iz delovne niti predvajalnika.
