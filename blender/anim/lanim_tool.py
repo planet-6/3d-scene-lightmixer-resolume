@@ -111,6 +111,15 @@ def lpack_dc(path, info):
 
 
 # ---------------------------------------------------------------- build
+def auto_band_rows(nf, w, budget_mb=3000):
+    """Visina pasu (vrstice jedra) za sestavo, da vrh procesa ostane pod budget_mb. Meritev (mehki, 150 slicic,
+    jedro sirine 468 px): ~0,9 GB osnova in ~140 B na piksel slicice v pasu z robom 2 x 48 vrstic (tu z rezervo 180 B).
+    Izhod je bit-identicen za vsako visino pasu (preverjeno 256, 128, 64), vpliva samo na pomnilnik in cas.
+    Kratki loopi (30 slicic) ostanejo pri 256."""
+    rows = int((budget_mb - 900) * 1e6 / (180.0 * nf * w)) - 96
+    return max(16, min(256, rows // 16 * 16))
+
+
 def check_work(work, a, files):
     """Delovna mapa hrani vmesne rezultate ene gradnje (nadaljevanje po prekinitvi). Ce je bila narejena z drugimi
     argumenti ali vhodi, je ne uporabimo (sicer bi tiho vzeli stare rezultate)."""
@@ -143,6 +152,8 @@ def cmd_build(a):
     nf = len(cf)
     if [LC.frame_no(p) for p in sf] != [LC.frame_no(p) for p in cf[::2]]:
         raise SystemExit("izvidnik mora imeti vsako drugo slicico jedra (0001, 0003, ...)")
+    if a.band_rows <= 0:
+        a.band_rows = auto_band_rows(nf, C.image_size(cf[0], LC.passes_in(cf[0])[0])[0])
     check_work(work, a, bf + cf + sf + sorted(glob.glob(os.path.join(a.base, "guides", "*.exr"))) +
                sorted(glob.glob(os.path.join(a.core, "guides", "*.exr"))) + [a.blend, a.groups])
     passes = LC.passes_in(cf[0])
@@ -155,9 +166,9 @@ def cmd_build(a):
     if abs(cw / float(wf) - ch / float(hf)) > 1e-6 or cw > wf:
         raise SystemExit("jedro %dx%d ne ustreza izrezu %dx%d (enako merilo v obeh smereh, najvec 100 %%)" % (cw, ch, wf, hf))
     bands = LC.Bands(nf, a.fps)
-    rep = {"profile": a.profile, "frames": nf, "fps": a.fps, "crop": crop, "pack": [W, H], "layers": layers,
+    rep = {"profile": a.profile, "band_rows": a.band_rows, "frames": nf, "fps": a.fps, "crop": crop, "pack": [W, H], "layers": layers,
            "bands": {"k3": bands.k3, "hi": bands.hi, "noise": bands.noise}}
-    log("%s: %d slicic, %d passov, paket %dx%d, izrez %s" % (a.profile, nf, len(layers), W, H, crop))
+    log("%s: %d slicic, %d passov, paket %dx%d, izrez %s, pas %d vrstic" % (a.profile, nf, len(layers), W, H, crop, a.band_rows))
     only = [n for n in a.only.split(",") if n]
     anim_only = [n for n in a.anim_passes.split(",") if n]
     if [n for n in anim_only if n not in layers]:
@@ -490,7 +501,7 @@ def main():
     b.add_argument("--out", required=True)
     b.add_argument("--work", required=True)
     b.add_argument("--fps", type=int, default=30)
-    b.add_argument("--band-rows", type=int, default=256)
+    b.add_argument("--band-rows", type=int, default=0, help="visina pasu sestave v vrsticah jedra; 0 = samodejno po pomnilniku")
     b.add_argument("--limit-mb", type=int, default=5500)
     b.add_argument("--only", default="", help="samo sestava teh passov (test pomnilnika), brez paketa")
     c = sp.add_parser("check")
