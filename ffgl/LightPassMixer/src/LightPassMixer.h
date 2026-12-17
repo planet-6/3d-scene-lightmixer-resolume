@@ -34,6 +34,7 @@
 #include "SceneCache.h"
 
 struct MixTarget;// vmesna tekstura dvoprehodnega mesanja (LightPassMixer.cpp)
+struct LoopShare;// predvajalnik loopa, deljen med instancami iste scene (LightPassMixer.cpp)
 
 class LightPassMixer : public CFFGLPlugin
 {
@@ -188,20 +189,23 @@ private:
 
 	// ---- animiran loop (.lanim poleg .lpack). Vse spodaj tece samo, ko je Loop vklopljen in ima scena .lanim;
 	// staticen paket (ali Loop izklopljen) ne dobi ne niti, ne seje dekoderja, ne shaderja, izris je enak kot v4.1.
-	void UpdateLoop( double nowSec );// toplo: primerjave; zagon, ustavitev in priprava so hladni
-	void StartLoop();                // hladno: .lanim ob paketu? zazene predvajalnik (nit bere in preverja)
-	void StopLoop();                 // hladno: ustavi nit in sejo, sprosti povrsine (GL nit)
+	void UpdateLoop( double nowSec, int animLit );// toplo: primerjave; zagon, mirovanje in priprava so hladni
+	void StartLoop();                // hladno: .lanim ob paketu? prikljuci se deljenemu predvajalniku scene (ali ga zazene)
+	void StopLoop();                 // hladno: odklopi se; zadnja instanca predvajalnik sprosti (GL nit ne caka)
+	lpm::LoopPlayer* LoopP() const;
 	bool LoopReady( std::string& why );// hladno: animProgram in tabele pravokotnikov (enkrat na .lanim)
 	int SplitAnim( int count );      // toplo: prizgane luci -> animirane (animData) in ostale (staticData)
-	int AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC );// toplo: slicica loopa za ta frame ali -1
+	int AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC, bool& repeats );// toplo: slicica loopa ali -1
 	void DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, float offX, float offY );
 	void DrawScene( int count, int prevCount, int soft, float dither, const OutputTarget& out, int animFrame, GLuint texY, GLuint texC,
 					float offX = 0.0f, float offY = 0.0f );
-	lpm::LoopPlayer* loop = nullptr;
+	LoopShare* loopShare = nullptr;// deljen predvajalnik scene (nullptr: ni .lanim, izklopljeno ali mirovanje)
 	const lpm::SharedScene* loopScene = nullptr;// scena zadnjega poskusa (en poskus na sceno in vklop)
 	uint64_t loopSceneSig = 0;
-	bool loopLive    = false;// predvajalnik tece in tabele so v animProgram
-	double loopStart = 0.0;  // zacetek prostega teka (s)
+	bool loopLive   = false;// predvajalnik tece in tabele so v animProgram
+	bool loopKnown  = false;// layerAnim velja za to sceno (ostane tudi med mirovanjem)
+	bool loopFailed = false;// napaka za to sceno: brez ponovnega poskusa do nove scene ali vklopa
+	int loopGen     = -1;   // generacija predvajalnika deljene scene, za katero so tabele pripravljene
 	unsigned char layerAnim[ kMaxLayers ];// sloj ima animiran ostanek (po indeksu sloja paketa)
 	float animData[ kMaxLayers * 4 ];
 	float staticData[ kMaxLayers * 4 ];

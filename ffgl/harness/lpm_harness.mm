@@ -34,6 +34,9 @@
 //   lpm_harness animframes <bundle> <lpack> <outdir> <frame,...> [W H]
 //        animiran loop (Loop vklopljen, vse luci bele, brez ditherja): izbrane slicice loopa (testni kljuc) kot
 //        surovi RGBA16F (vrstice od spodaj) v outdir/frame_K.f16, za primerjavo s formulo orodja
+//   lpm_harness animpaced <bundle> <lpack> <W> <H> <fps> <seconds>
+//        mirne luci, izris v taktu gostitelja (fps), cas frame-a z glFinish (povprecje, p95): strosek animiranega
+//        loopa v realnem casu (pri 60 fps vsak drugi frame kopija predpomnilnika)
 //   lpm_harness loadbench <bundle> <lpackA> <lpackB> [W H dynamic fps]
 //        nalaganje in menjava scene pri danem fps (privzeto 60, kot Arena): najdaljsi frame (CPU + GPU, z glFinish)
 //        med prvim nalaganjem scene A, med menjavo na B (do konca pretapljanja) in poraba pomnilnika
@@ -953,8 +956,9 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 	double fpLoaded = FootprintMB();
 	// Animiran loop (scena z .lanim, Loop vklopljen): pocakamo, da tece, da meritev meri animiran izris
 	LoopHooks();
-	int loopStartFrame = -1;
-	double fpLoop      = fpLoaded;
+	int loopStartFrame      = -1;
+	double fpLoop           = fpLoaded;
+	std::string loopRunning = "null";
 	{
 		int f = -1, players = 0, th = 0, se = 0;
 		if( LoopStatus( f, players, th, se ) && players > 0 )
@@ -969,6 +973,7 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			}
 			loopStartFrame = f;
 			fpLoop         = FootprintMB();
+			loopRunning    = LoopStatusJson();
 		}
 	}
 
@@ -1137,13 +1142,13 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
 			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
 			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u, "
-			"\"loop_start_frame\": %d, \"footprint_loop_mb\": %.1f, \"loop_end\": %s}\n",
+			"\"loop_start_frame\": %d, \"footprint_loop_mb\": %.1f, \"loop_running\": %s, \"loop_end\": %s}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
 			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, g_loadFootprintPeak, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
 			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError(),
-			loopStartFrame, fpLoop, LoopStatusJson().c_str() );
+			loopStartFrame, fpLoop, loopRunning.c_str(), LoopStatusJson().c_str() );
 	return 0;
 }
 
@@ -2404,7 +2409,19 @@ static int LoopTest( const char* lanim, const char* lpack, const char* ref, int 
 	std::unique_ptr< lpm::LoopPlayer > p( new lpm::LoopPlayer() );
 	p->Start( lanim, lpack, lp );
 	double startMs = 0;
-	const bool running = WaitStarted( *p, startMs );
+	bool running   = WaitStarted( *p, startMs );
+	if( running && fault == 1 )
+	{
+		// seja nastane ob prvi zahtevi: napaka seje se pokaze tam
+		GLuint ty = 0, tc = 0;
+		int shown = -1;
+		for( int k = 0; k < 1000 && p->GetState() == lpm::LoopPlayer::RUNNING; ++k )
+		{
+			p->Acquire( 0, 0, ty, tc, shown );
+			usleep( 1000 );
+		}
+		running = p->GetState() == lpm::LoopPlayer::RUNNING;
+	}
 	std::string res = "{\"mode\":\"loopplayer\",\"fault\":" + std::to_string( fault ) + ",\"start_ms\":" + std::to_string( startMs );
 	if( !running )
 	{
@@ -2486,9 +2503,12 @@ static int LoopTest( const char* lanim, const char* lpack, const char* ref, int 
 		const auto w0 = Clock::now();
 		GLuint ty0 = 0, tc0 = 0;
 		int sh0 = -1;
+		// v taktu gostitelja (kot plugin): zamenjan slot se sprosti po enem izhodnem frame-u
 		for( int k = 0; k < 2000 && sh0 != 0; ++k )
 			if( !p->Acquire( 0, 0, ty0, tc0, sh0 ) || sh0 != 0 )
 				usleep( 1000 );
+		usleep( (useconds_t)( 1000000 / std::max( outFps, 1 ) ) );
+		p->Acquire( 0, 0, ty0, tc0, sh0 );
 		warmupOk = sh0 == 0;
 		warmupMs = std::chrono::duration< double, std::milli >( Clock::now() - w0 ).count();
 	}
@@ -2623,6 +2643,13 @@ static int LoopTest( const char* lanim, const char* lpack, const char* ref, int 
 	getrusage( RUSAGE_SELF, &ru1 );
 	const double cpu = ( ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec + ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec ) +
 					   ( ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec + ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec ) / 1e6;
+	// klip ne risi vec (brez klicev Acquire): nit po kIdleSessionSec sama zapre sejo dekoderja
+	int sessionsIdle = -1;
+	if( fault == 0 )
+	{
+		usleep( (useconds_t)( ( lpm::LoopPlayer::kIdleSessionSec + 0.7 ) * 1e6 ) );
+		sessionsIdle = lpm::LoopPlayer::SessionCount();
+	}
 	const lpm::LoopPlayer::Stats st = p->GetStats();
 	const std::string state = p->GetState() == lpm::LoopPlayer::RUNNING ? "running" : "failed";
 	const std::string perr  = p->GetState() == lpm::LoopPlayer::RUNNING ? "" : JsonEsc( p->Error() );
@@ -2675,11 +2702,11 @@ static int LoopTest( const char* lanim, const char* lpack, const char* ref, int 
 			  "\"integrity_checked\":%ld,\"integrity_bad\":%ld,"
 			  "\"decoded\":%ld,\"decode_errors\":%ld,\"surfaces\":%ld,\"acquire_ms_mean\":%.4f,\"acquire_ms_max\":%.3f,\"cpu_pct_one_core\":%.1f,"
 			  "\"footprint_mb\":{\"before\":%.1f,\"started\":%.1f,\"running\":%.1f,\"end\":%.1f,\"after_stop\":%.1f,\"cycle2\":%.1f,\"cycle12\":%.1f},"
-			  "\"decoder_footprint_mb\":%.1f,\"lifecycle_growth_mb\":%.2f,\"lifecycle_cycles\":%d,\"warmup_ok\":%d,\"warmup_ms\":%.1f}",
+			  "\"decoder_footprint_mb\":%.1f,\"lifecycle_growth_mb\":%.2f,\"lifecycle_cycles\":%d,\"warmup_ok\":%d,\"warmup_ms\":%.1f,\"sessions_after_idle\":%d}",
 			  state.c_str(), perr.c_str(), info.atlasW, info.atlasH, info.chroma, N, s0.hashMs, badPx, checkedPx, maxDiff, outFrames, animFrames, wall,
 			  st.late - s0.late, st.requests - s0.requests, shownWrong, firstWrong, noFrame, integrityChecked, integrityBad, st.decoded, st.decodeErrors, st.surfaces, acqSum / std::max( outFrames, 1 ),
 			  acqMax, 100.0 * cpu / wall, fp0, fpStarted, fp60, fpEnd, fpStop, fpCycle2, fpCycleEnd, dec60, fpCycleEnd - fpCycle2, cyclesDone,
-			  warmupOk ? 1 : 0, warmupMs );
+			  warmupOk ? 1 : 0, warmupMs, sessionsIdle );
 	res += buf;
 	printf( "%s\n", res.c_str() );
 	if( getenv( "LPM_FOOTPRINT" ) )
@@ -2830,6 +2857,49 @@ static int HashLooks( const char* bundle, const char* lpack, int w, int h, int l
 	scenario( "blackout", 3, [&]( int i ) { pl.SetF( "Blackout", i == 1 ? 1.0f : 0.0f ); } );
 	unsigned char md[ CC_SHA256_DIGEST_LENGTH ];
 	CC_SHA256_Final( md, &all );
+	// Mirovanje (brez hasha): 3,5 s pri 30 fps; animirani skupini (animOff) ostaneta ugasnjeni -> plugin po 3 s
+	// odklopi predvajalnik (0 sej, 0 niti). Nato skupini prizgemo: animacija se mora vrniti.
+	if( !off.empty() && loopOn == 1 )
+	{
+		const auto t0 = Clock::now();
+		while( std::chrono::duration< double >( Clock::now() - t0 ).count() < 3.5 )
+		{
+			Frame( pl, t, 128.0f );
+			glFlush();
+			usleep( 33000 );
+		}
+		glFinish();
+		// nit za pospravljanje (Dispose) zapre sejo asinhrono: pocakamo, da stevci padejo (najvec 3 s)
+		for( int i = 0; i < 300; ++i )
+		{
+			int f = -1, players = 0, th = 0, se = 0;
+			if( !LoopStatus( f, players, th, se ) || players + th + se == 0 )
+				break;
+			Frame( pl, t, 128.0f );
+			glFinish();
+			usleep( 10000 );
+		}
+		out += ",\"idle_loop\":" + LoopStatusJson();
+		{
+			for( int g : off )
+				pl.SetF( "G" + std::to_string( g ) + " Dimmer", 100.0f );
+			const auto r0 = Clock::now();
+			int f = -1, players = 0, th = 0, se = 0;
+			double ms = -1;
+			for( int i = 0; i < 300; ++i )
+			{
+				Frame( pl, t, 128.0f );
+				glFinish();
+				if( LoopStatus( f, players, th, se ) && f >= 0 )
+				{
+					ms = std::chrono::duration< double, std::milli >( Clock::now() - r0 ).count();
+					break;
+				}
+				usleep( 10000 );
+			}
+			out += ",\"resume_ms\":" + std::to_string( ms ) + ",\"resume_loop\":" + LoopStatusJson();
+		}
+	}
 	char hx[ 65 ];
 	for( int i = 0; i < 32; ++i )
 		snprintf( hx + 2 * i, 3, "%02x", md[ i ] );
@@ -2909,12 +2979,59 @@ static int AnimFrames( const char* bundle, const char* lpack, const char* outdir
 	return bad ? 1 : 0;
 }
 
+static int AnimPaced( const char* bundle, const char* lpack, int w, int h, int fps, double seconds )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	Plugin pl;
+	if( !InitPlugin( pl, w, h ) )
+		return 2;
+	Target t;
+	t.Create( w, h );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+		return 2;
+	int f = -1, players = 0, th = 0, se = 0;
+	for( int i = 0; i < 300 && f < 0; ++i )
+	{
+		Frame( pl, t, 128.0f );
+		glFinish();
+		usleep( 5000 );
+		if( !LoopStatus( f, players, th, se ) )
+			break;
+	}
+	std::vector< double > ms;
+	const auto t0 = Clock::now();
+	for( long i = 0;; ++i )
+	{
+		const auto due = t0 + std::chrono::microseconds( (long long)( i * 1000000.0 / fps ) );
+		if( std::chrono::duration< double >( due - t0 ).count() > seconds )
+			break;
+		while( Clock::now() < due )
+			usleep( 200 );
+		const auto a = Clock::now();
+		Frame( pl, t, 128.0f );
+		glFinish();
+		ms.push_back( std::chrono::duration< double, std::milli >( Clock::now() - a ).count() );
+	}
+	LoopStatus( f, players, th, se );
+	printf( "{\"mode\":\"animpaced\",\"fps\":%d,\"frames\":%d,\"frame_ms_mean\":%.4f,\"frame_ms_p50\":%.4f,\"frame_ms_p95\":%.4f,\"loop_frame\":%d,"
+			"\"sessions\":%d,\"fallback_logs\":%d}\n",
+			fps, (int)ms.size(), Mean( ms ), Pct( ms, 0.5 ), Pct( ms, 0.95 ), f, se, FallbackLogs() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	return 0;
+}
+
 int main( int argc, char** argv )
 {
 	@autoreleasepool
 	{
 		if( argc >= 2 && !strcmp( argv[ 1 ], "effects" ) )
 			return TestEffects();
+		if( argc >= 8 && !strcmp( argv[ 1 ], "animpaced" ) )
+			return AnimPaced( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), atoi( argv[ 5 ] ), atoi( argv[ 6 ] ), atof( argv[ 7 ] ) );
 		if( argc >= 6 && !strcmp( argv[ 1 ], "hashlooks" ) )
 			return HashLooks( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), atoi( argv[ 5 ] ), argc > 6 ? atoi( argv[ 6 ] ) : -1, argc > 7 ? argv[ 7 ] : "" );
 		if( argc >= 6 && !strcmp( argv[ 1 ], "animframes" ) )

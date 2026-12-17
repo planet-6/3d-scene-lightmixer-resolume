@@ -131,6 +131,7 @@ void LoopPlayer::Start( const std::string& lanimPath, const std::string& lpackPa
 	late      = 0;
 	hashMs    = 0.0;
 	nFrames   = 1;
+	requestCount.store( 0 );
 	decodedCount.store( 0 );
 	errorCount.store( 0 );
 	state.store( STARTING, std::memory_order_release );
@@ -408,18 +409,21 @@ void LoopPlayer::Run( std::string lanimPath, std::string lpackPath, LpackInfo lp
 		fail( "stopped" );
 		return;
 	}
-	if( !CreateSession( err ) )
-	{
-		fail( err );
-		return;
-	}
 	nFrames = file.Info().frames;
 	state.store( RUNNING, std::memory_order_release );
 	const int n       = nFrames;
 	int consecutive   = 0;
 	bool recreated    = false;
+	long seen = 0;// zadnji videni requestCount
 	while( !cancel.load( std::memory_order_relaxed ) && state.load( std::memory_order_acquire ) == RUNNING )
 	{
+		const long rq = requestCount.load( std::memory_order_acquire );
+		if( rq == 0 )
+		{
+			// se nobene zahteve (animirani sloji ugasnjeni): brez seje, brez dela
+			dispatch_semaphore_wait( (dispatch_semaphore_t)wake, DISPATCH_TIME_FOREVER );
+			continue;
+		}
 		const int wv = want.load( std::memory_order_acquire );
 		const int fr = ( wv & 0xFFFF ) % n, nx = ( wv >> 16 ) % n;
 		// cilji: gostitelj hitrejsi od loopa (naslednja == zahtevana): zahtevana (se bo prikazala ob naslednjem
@@ -447,9 +451,19 @@ void LoopPlayer::Run( std::string lanimPath, std::string lpackPath, LpackInfo lp
 				free = &s;
 		if( next < 0 || !free )
 		{
-			// nic za delati: cakamo na novo zahtevo ali prost slot (GL nit da znak) ali na Stop / Dispose
-			dispatch_semaphore_wait( (dispatch_semaphore_t)wake, DISPATCH_TIME_FOREVER );
+			// nic za delati: cakamo na novo zahtevo ali prost slot (GL nit da znak) ali na Stop / Dispose;
+			// kIdleSessionSec brez zahtev (klip ne risi ali animirani sloji ugasnjeni): seja gre
+			seen             = rq;
+			const bool timed = dispatch_semaphore_wait( (dispatch_semaphore_t)wake,
+														dispatch_time( DISPATCH_TIME_NOW, (int64_t)( kIdleSessionSec * NSEC_PER_SEC ) ) ) != 0;
+			if( timed && session && requestCount.load( std::memory_order_acquire ) == seen )
+				DestroySession();
 			continue;
+		}
+		if( !session && !CreateSession( err ) )
+		{
+			fail( err );
+			break;
 		}
 		if( DecodeInto( next, *free ) )
 		{
@@ -548,6 +562,8 @@ int LoopPlayer::BindSurface( __CVBuffer* pb )
 bool LoopPlayer::Acquire( int frame, int next, GLuint& texY, GLuint& texC, int& shown )
 {
 	++tick;
+	requestCount.fetch_add( 1, std::memory_order_release );
+	const double now = std::chrono::duration< double >( std::chrono::steady_clock::now().time_since_epoch() ).count();
 	if( state.load( std::memory_order_acquire ) != RUNNING )
 		return false;
 	const int n = nFrames;
@@ -582,20 +598,21 @@ bool LoopPlayer::Acquire( int frame, int next, GLuint& texY, GLuint& texC, int& 
 	{
 		if( shownSlot >= 0 )
 		{
-			slots[ shownSlot ].retiredAt = tick;
+			slots[ shownSlot ].retiredAt   = tick;
+			slots[ shownSlot ].retiredTime = now;
 			slots[ shownSlot ].state.store( SLOT_RETIRED, std::memory_order_release );
 		}
 		slots[ best ].state.store( SLOT_SHOWN, std::memory_order_release );
 		shownSlot = best;
 	}
-	// sprostitev: zamenjane po kRetire klicih; dekodirane za prikazano (zastarele) in tiste naprej, ki niso
-	// ne naslednja ne frame + 1 (napoved se je spremenila)
+	// sprostitev: zamenjane po kRetire klicih in kRetireSec; dekodirane za prikazano (zastarele) in tiste naprej, ki
+	// niso naslednja (ali frame + 1, ko je gostitelj hitrejsi od loopa in je naslednja enaka zahtevani)
 	bool freed = false;
 	for( int i = 0; i < kSlots; ++i )
 	{
 		Slot& s      = slots[ i ];
 		const int st = s.state.load( std::memory_order_acquire );
-		if( st == SLOT_RETIRED && tick - s.retiredAt >= kRetire )
+		if( st == SLOT_RETIRED && tick - s.retiredAt >= kRetire && now - s.retiredTime >= kRetireSec )
 		{
 			ReleaseSlot( s );
 			freed = true;
@@ -603,7 +620,7 @@ bool LoopPlayer::Acquire( int frame, int next, GLuint& texY, GLuint& texC, int& 
 		else if( st == SLOT_READY )
 		{
 			const int f = s.frame.load( std::memory_order_relaxed );
-			if( Back( f, frame ) <= n / 2 || ( f != next && f != ( frame + 1 ) % n ) )
+			if( Back( f, frame ) <= n / 2 || ( f != next && !( next == frame && f == ( frame + 1 ) % n ) ) )
 			{
 				ReleaseSlot( s );
 				freed = true;

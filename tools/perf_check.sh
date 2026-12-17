@@ -116,6 +116,8 @@ if [ -f "$ANIM/flag_soft.lanim" ] && [ -f "$ANIM/flag_sharp.lanim" ] && [ -f "$A
     rm -f "$TMP/ref_$p.yuv"
     "$H" bench "$REL" "$ANIM/flag_$p.lpack" 1080 1920 600 1 0 0 2>/dev/null | record anim_bench_$p || fail "no result for anim_bench_$p"
   done
+  # dve instanci iste scene: en deljen predvajalnik (ena seja dekoderja)
+  "$H" bench "$REL" "$ANIM/flag_soft.lpack" 1080 1920 300 2 0 0 2>/dev/null | record anim_bench_2inst || fail "no result for anim_bench_2inst"
 else
   echo "== anim: SKIPPED (no test packs in $ANIM)"
   echo '{"skipped": 1}' | record anim_skipped || fail "cannot record anim_skipped"

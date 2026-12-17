@@ -486,6 +486,31 @@ static void ReleaseMix( MixTarget* m )
 		}
 }
 
+// Predvajalnik loopa je deljen med instancami iste scene (ista SharedScene, torej isti GL share group, in isti
+// podpis datoteke): ena seja dekoderja, ena ura (zacetek prostega teka), en predpomnilnik tekstur, ena slicica na
+// izhodni frame. Mirovanje: kLoopIdleSec brez animiranega izrisa katere koli instance -> predvajalnik gre (nit, seja,
+// povrsine); uspava ga katera koli instanca iste skupine kontekstov, ki risi (sicer seja ze zaprla nit sama:
+// LoopPlayer::kIdleSessionSec). Prizgan animiran sloj ga zbudi. Register in stevci pod g_loopMutex (hladne poti).
+struct LoopShare
+{
+	const lpm::SharedScene* scene = nullptr;
+	uint64_t sig                  = 0;
+	std::string lanim;
+	lpm::LoopPlayer* player = nullptr;// nullptr = mirovanje
+	int refs                = 0;
+	int gen                 = 0;    // nova generacija ob vsakem novem predvajalniku (instance pripravijo tabele)
+	double start            = -1.0; // zacetek prostega teka (s), -1 = se ne tece
+	double lastUse          = 0.0;  // zadnji animiran izris katere koli instance (s)
+	double stamp            = -1.0; // cas zadnjega izracuna slicice (en izracun na izhodni frame)
+	int frame               = 0;
+	int next                = 0;
+	bool announced          = false;
+	bool failLogged         = false;
+};
+static std::mutex g_loopMutex;
+static std::vector< std::unique_ptr< LoopShare > > g_loopShares;
+static const double kLoopIdleSec = 3.0;
+
 // Samo za test (lpm_harness, prek dlsym), Arena tega ne klice: animiran loop. LpmTestSetLoopFrame(f >= 0)
 // zahteva slicico f (namesto proste ure), -1 = prosti tek. LpmTestLoopStatus: slicica zadnjega animiranega
 // izrisa (-1 = staticen), zivi predvajalniki, niti in seje dekoderja. LpmTestLoopFault: vbrizgana napaka.
@@ -764,7 +789,10 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 void LightPassMixer::ReleaseScene()
 {
 	StopLoop();
-	loopScene = nullptr;
+	loopScene  = nullptr;
+	loopKnown  = false;
+	loopFailed = false;
+	std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
 	lpm::SceneCache::Release( nextScene );
 	lpm::SceneCache::Release( scene );
 	lpm::SceneCache::Release( prevScene );
@@ -1380,12 +1408,14 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	const float dither = V( OutId( O_DITHER ) ) > 0.5f ? 1.0f / 255.0f : 0.0f;
 	// Animiran loop: samo s predvajalnikom (Loop vklopljen in .lanim ob paketu) in prizganim animiranim slojem;
 	// sicer animFrame -1 in vse spodaj je enako kot v4.1 (slicica loopa je del kljuca predpomnilnika)
-	UpdateLoop( nowSec );
-	int animFrame = -1;
+	const int animLit = loopKnown ? SplitAnim( count ) : 0;
+	UpdateLoop( nowSec, animLit );
+	int animFrame   = -1;
+	bool animRepeat = false;
 	GLuint atlasY = 0, atlasC = 0;
-	if( loopLive && SplitAnim( count ) > 0 )
-		animFrame = AnimFrame( nowSec, gap, atlasY, atlasC );
-	if( loop )
+	if( loopLive && animLit > 0 )
+		animFrame = AnimFrame( nowSec, gap, atlasY, atlasC, animRepeat );
+	if( loopKnown )
 		g_statLoopFrame.store( animFrame, std::memory_order_relaxed );
 
 	// med pretapljanjem se slika spreminja vsak frame: brez predpomnilnika. Prav tako ne med prvim
@@ -1393,13 +1423,22 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	// ugasnjene): ker taka tekstura ni vezana (zgoraj), bi bili ti frame-i "mirni" pogosteje kot prej
 	// in bi tudi dinamicen look po nakljucju casa diska zasedel predpomnilnik (4 B/piksel)
 	const bool loadingBlack = scene && scene->banded && !announcedReady && count == 0;
-	const bool same = !prevScene && !loadingBlack && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
-					  animFrame == lastAnimFrame && std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
+	const bool lightsSame = !prevScene && !loadingBlack && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
+							std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
+	const bool same       = lightsSame && animFrame == lastAnimFrame;
+	// Nova slicica loopa pri mirnih lucih, ki bo vidna tudi naslednji izhodni frame (gostitelj hitrejsi od loopa,
+	// npr. 60 fps pri 30 fps loopu): narisemo jo naravnost v predpomnilnik, naslednji frame je samo kopija
+	const bool animToCache = !same && lightsSame && animFrame >= 0 && animRepeat;
 	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev (animiran izris je
 	// vedno enoprehoden)
 	OutputTarget out;
 	twoPassNow = UpdateMixTarget( ( !same || !cacheValid ) && animFrame < 0, count, same ? 0 : prevCount, nowSec, out );
-	if( !same )
+	if( animToCache )
+	{
+		lastAnimFrame = animFrame;
+		cacheValid    = false;// spodaj: izris v predpomnilnik in kopija
+	}
+	else if( !same )
 	{
 		// Luci se spreminjajo: risemo naravnost v hostov FBO, predpomnilnik ni vec veljaven
 		std::memcpy( lastLights, lightsData, sizeof( float ) * 4 * (size_t)count );
@@ -1546,8 +1585,10 @@ int LightPassMixer::SplitAnim( int count )
 
 // Prosti tek: slicica = cas od zacetka x fps (po modulu); naslednja = ob naslednjem izhodnem frame-u (cas tega
 // frame-a kot ocena), da jo nit dekodira vnaprej. Vrne prikazano slicico ali -1 (se nobene: staticen izris).
-int LightPassMixer::AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC )
+int LightPassMixer::AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC, bool& repeats )
 {
+	LoopShare* sh            = loopShare;
+	lpm::LoopPlayer* loop    = sh->player;
 	const lpm::LanimInfo& li = loop->Info();
 	const int forced         = g_testLoopFrame.load( std::memory_order_relaxed );
 	int frame = 0, next = 0;
@@ -1555,14 +1596,24 @@ int LightPassMixer::AnimFrame( double nowSec, double frameDt, GLuint& texY, GLui
 		frame = next = forced % li.frames;
 	else
 	{
-		const double t  = std::max( nowSec - loopStart, 0.0 ) * li.fps;
-		const double dt = std::min( std::max( frameDt, 1.0 / 240.0 ), 0.1 ) * li.fps;
-		frame           = (int)std::fmod( t, (double)li.frames );
-		next            = (int)std::fmod( t + dt, (double)li.frames );
+		// en izracun na izhodni frame za vse instance scene (iste zahteve, ena napoved naslednje)
+		if( sh->stamp < 0.0 || nowSec - sh->stamp > 0.001 || nowSec < sh->stamp )
+		{
+			const double step = sh->stamp >= 0.0 && nowSec > sh->stamp ? nowSec - sh->stamp : frameDt;
+			const double t    = std::max( nowSec - sh->start, 0.0 ) * li.fps;
+			const double dt   = std::min( std::max( step, 1.0 / 240.0 ), 0.1 ) * li.fps;
+			sh->frame         = (int)std::fmod( t, (double)li.frames );
+			sh->next          = (int)std::fmod( t + dt, (double)li.frames );
+			sh->stamp         = nowSec;
+		}
+		frame = sh->frame;
+		next  = sh->next;
 	}
-	int shown = -1;
+	sh->lastUse = nowSec;
+	int shown   = -1;
 	if( !loop->Acquire( frame, next, texY, texC, shown ) )
 		return -1;
+	repeats = next == frame && shown == frame;
 	return shown;
 }
 
@@ -1618,19 +1669,23 @@ void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLui
 
 // ------------------------------------------------------------------ animiran loop (hladno)
 
-// Vsak frame: ena primerjava, ko ni nicesar za narediti (staticen paket ali Loop izklopljen). Predvajalnik se
-// zazene enkrat na sceno (in vklop Loop), ko je scena v celoti na GPU; napaka ostane do nove scene ali vklopa.
-// Ob menjavi scene se predvajalnik stare scene ustavi takoj: med pretapljanjem (Scene Fade) je stara scena
-// staticna (njeno casovno povprecje), nova zacne animacijo, ko je njen predvajalnik pripravljen (nacrt, P4 v1).
-void LightPassMixer::UpdateLoop( double nowSec )
+// Vsak frame: ena primerjava, ko ni nicesar za narediti (staticen paket ali Loop izklopljen). Instanca se
+// prikljuci deljenemu predvajalniku scene, ko je scena v celoti na GPU in je ob njej .lanim; napaka ostane do nove
+// scene ali vklopa. Seja dekoderja nastane sele ob prvi zahtevi (prizgan animiran sloj). Mirovanje glej LoopShare.
+// Ob menjavi scene se instanca takoj odklopi: med pretapljanjem (Scene Fade) je stara scena staticna (casovno
+// povprecje), nova zacne animacijo, ko je njen predvajalnik pripravljen.
+void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 {
 	const bool on = V( P_LOOP ) > 0.5f && scene && scene->Ready();
 	if( !on )
 	{
-		if( loop || loopScene )
+		if( loopShare || loopScene )
 		{
 			StopLoop();
-			loopScene = nullptr;
+			loopScene  = nullptr;
+			loopKnown  = false;
+			loopFailed = false;
+			std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
 		}
 		return;
 	}
@@ -1639,42 +1694,95 @@ void LightPassMixer::UpdateLoop( double nowSec )
 		StopLoop();
 		loopScene    = scene;
 		loopSceneSig = scene->sig;
+		loopKnown    = false;
+		loopFailed   = false;
+		std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
 		StartLoop();
 		return;
 	}
-	if( !loop )
+	if( loopFailed || !loopShare )
 		return;
-	// napaka kadar koli (tudi med predvajanjem: dekoder, izgubljena seja, vezava v GL): ena vrstica v log,
-	// viri se sprostijo, scena ostane staticna do nove scene ali ponovnega vklopa Loop
+	std::unique_lock< std::mutex > lock( g_loopMutex );
+	// mirovanje: predvajalniki scen te skupine kontekstov, ki jih kLoopIdleSec nobena instanca ni animirano risala
+	void* group = (void*)CGLGetShareGroup( CGLGetCurrentContext() );
+	for( auto& sh : g_loopShares )
+		if( sh->player && sh->start >= 0.0 && sh->scene->shareGroup == group && nowSec - sh->lastUse > kLoopIdleSec &&
+			sh->player->GetState() == lpm::LoopPlayer::RUNNING )
+		{
+			lpm::LoopPlayer::Dispose( sh->player );// GL viri takoj (isti share group), nit in seja v niti za pospravljanje
+			sh->player = nullptr;
+			sh->stamp  = -1.0;
+		}
+	LoopShare* sh = loopShare;
+	if( !sh->player )
+	{
+		loopLive = false;
+		if( animLit > 0 )
+		{
+			// zbujenje: nov predvajalnik (vezava paketa je zapomnjena, do prve slicice nekaj 10 ms statike)
+			sh->player = new lpm::LoopPlayer();
+			sh->player->Start( sh->lanim, scene->path, scene->file.Info() );
+			++sh->gen;
+			sh->lastUse = nowSec;
+		}
+		return;
+	}
+	lpm::LoopPlayer* loop = sh->player;
+	// napaka kadar koli (tudi med predvajanjem: dekoder, izgubljena seja, vezava v GL): ena vrstica v log na
+	// sceno, viri se sprostijo (zadnja instanca), scena ostane staticna do nove scene ali ponovnega vklopa Loop
 	const int st = loop->GetState();
 	if( st == lpm::LoopPlayer::FAILED )
 	{
-		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + loop->Error() ).c_str() );
+		if( !sh->failLogged )
+			FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + loop->Error() ).c_str() );
+		sh->failLogged = true;
+		lock.unlock();
 		StopLoop();
+		loopFailed = true;
 		return;
 	}
-	if( loopLive || st != lpm::LoopPlayer::RUNNING )
+	if( animLit > 0 && loopLive )
+		sh->lastUse = nowSec;
+	if( loopLive && loopGen == sh->gen )
+		return;
+	loopLive = false;
+	if( st != lpm::LoopPlayer::RUNNING )
 		return;
 	std::string why;
 	if( !LoopReady( why ) )
 	{
 		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + why ).c_str() );
+		lock.unlock();
 		StopLoop();
+		loopFailed = true;
 		return;
 	}
 	loopLive  = true;
-	loopStart = nowSec;
-	int animated = 0;
+	loopKnown = true;
+	loopGen   = sh->gen;
+	if( sh->start < 0.0 )
+		sh->start = nowSec;// skupna ura vseh instanc te scene (ostane tudi cez mirovanje)
+	sh->lastUse = nowSec;
+	if( sh->announced )
+		return;
+	sh->announced = true;
+	int animated  = 0;
 	for( int l = 0; l < kMaxLayers; ++l )
 		animated += layerAnim[ l ] ? 1 : 0;
 	const lpm::LanimInfo& li = loop->Info();
 	FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop ready for " + scene->path + ": " + std::to_string( li.frames ) + " frames at " +
 						  std::to_string( li.fps ) + " fps, " + std::to_string( animated ) + " animated passes, " + li.profile + " (" +
-						  std::to_string( loop->Info().chroma ) + ")" )
+						  std::to_string( li.chroma ) + ")" )
 							.c_str() );
 }
 
-// .lanim ob paketu (isto ime, druga koncnica)? Brez njega nic (staticen paket). Nit preveri vezavo in ustvari sejo.
+lpm::LoopPlayer* LightPassMixer::LoopP() const
+{
+	return loopShare ? loopShare->player : nullptr;
+}
+
+// .lanim ob paketu (isto ime, druga koncnica)? Brez njega nic (staticen paket). Prikljucitev na deljen predvajalnik
+// scene ali nov (nit preveri vezavo; seja nastane ob prvi zahtevi).
 void LightPassMixer::StartLoop()
 {
 	const std::string& lp = scene->path;
@@ -1691,29 +1799,54 @@ void LightPassMixer::StartLoop()
 	struct stat st;
 	if( ::stat( la.c_str(), &st ) != 0 || !S_ISREG( st.st_mode ) )
 		return;
-	loop = new lpm::LoopPlayer();
-	loop->Start( la, lp, scene->file.Info() );
+	std::lock_guard< std::mutex > lock( g_loopMutex );
+	for( auto& sh : g_loopShares )
+		if( sh->scene == scene && sh->sig == scene->sig && !( sh->player && sh->player->GetState() == lpm::LoopPlayer::FAILED ) )
+		{
+			++sh->refs;
+			loopShare = sh.get();
+			return;
+		}
+	std::unique_ptr< LoopShare > sh( new LoopShare() );
+	sh->scene  = scene;
+	sh->sig    = scene->sig;
+	sh->lanim  = la;
+	sh->player = new lpm::LoopPlayer();
+	sh->refs   = 1;
+	sh->player->Start( la, lp, scene->file.Info() );
+	loopShare = sh.get();
+	g_loopShares.push_back( std::move( sh ) );
 }
 
 void LightPassMixer::StopLoop()
 {
-	if( loop )
+	if( loopShare )
 	{
-		lpm::LoopPlayer::Dispose( loop );// GL viri takoj, nit in seja v niti za pospravljanje (GL nit ne caka)
-		loop = nullptr;
+		std::lock_guard< std::mutex > lock( g_loopMutex );
+		if( --loopShare->refs <= 0 )
+		{
+			lpm::LoopPlayer::Dispose( loopShare->player );// GL viri takoj, nit in seja v niti za pospravljanje
+			for( size_t i = 0; i < g_loopShares.size(); ++i )
+				if( g_loopShares[ i ].get() == loopShare )
+				{
+					g_loopShares.erase( g_loopShares.begin() + (long)i );
+					break;
+				}
+		}
+		loopShare = nullptr;
 		g_statLoopFrame.store( -1, std::memory_order_relaxed );
 	}
 	loopLive    = false;
+	loopGen     = -1;
 	animCount   = 0;
 	staticCount = 0;
-	std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
 }
 
 // Tabele za animProgram (enkrat na .lanim): po indeksu sloja paketa krivulja in razpon pravokotnikov, pravokotniki
 // (core in ratio zaporedno po slojih). animProgram se prevede ob prvem .lanim (staticna instanca ga nima).
 bool LightPassMixer::LoopReady( std::string& why )
 {
-	const lpm::LanimInfo& li = loop->Info();
+	const lpm::LanimInfo& li = LoopP()->Info();
 	const lpm::LpackInfo& pi = scene->file.Info();
 	if( li.lpackWidth != scene->width || li.lpackHeight != scene->height || (int)pi.layers.size() != scene->layers )
 	{

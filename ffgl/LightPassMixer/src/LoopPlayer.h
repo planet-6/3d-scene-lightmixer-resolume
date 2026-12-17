@@ -3,8 +3,9 @@
 // in ima scena .lanim; staticen paket ga nikoli ne dobi (ne niti, ne seje dekoderja, ne pomnilnika).
 //
 // Zasnova (raziskava, rezultata 15 in 16):
-//  - delovna nit prebere in preveri .lanim (LanimFile), preveri vezavo na .lpack (SHA-256 pikslov),
-//    ustvari eno sejo VideoToolbox (samo strojni dekoder, izhod izrecno xf20 / xf44 v IOSurface) in dekodira
+//  - delovna nit prebere in preveri .lanim (LanimFile), preveri vezavo na .lpack (SHA-256 pikslov), ob prvi
+//    zahtevi ustvari eno sejo VideoToolbox (samo strojni dekoder, izhod izrecno xf20 / xf44 v IOSurface; po
+//    kIdleSessionSec brez zahtev jo zapre, pri naslednji zahtevi spet odpre) in dekodira
 //    slicice vnaprej od zahtevane (samo I-slicice: vsaka slicica se dekodira sama, skok je takojsen);
 //  - obroc slotov brez zaklepanja: vsak slot ima atomarno stanje, pise ga vedno samo ena stran
 //    (nit: FREE -> READY; GL nit: READY -> SHOWN -> RETIRED -> FREE);
@@ -84,6 +85,7 @@ public:
 	// je napaka dekoderja, 3 = pocasen dekoder (40 ms na slicico), 4 = pokvarjeni podatki slicic,
 	// 5 = napacen hash paketa. 0 = brez.
 	static void SetTestFault( int kind );
+	static constexpr double kIdleSessionSec = 3.0;// brez klica Acquire toliko s: nit zapre sejo dekoderja
 	// Samo za teste: zivi predvajalniki, tekoce niti in odprte seje dekoderja (vse instance skupaj)
 	static int LiveCount();
 	static int ThreadCount();
@@ -92,11 +94,14 @@ public:
 private:
 	// Vsak slot drzi eno dekodirano povrsino (mehki atlas ~8 MB, ostri 4:4:4 ~28 MB) in steje v pomnilnik
 	// dekoderja: toliko, kolikor je nujno: prikazana, naslednja (dekodirana vnaprej, dekodiranje 2 do 8 ms)
-	// in zamenjana, ki ostane se en klic Acquire (en izhodni frame: gostitelj je izris prejsnjega frame-a
-	// takrat ze poslal GPU, preden jo dekoder spet dobi).
-	static const int kRetire = 1;
-	static const int kSlots  = 3;
+	// in zamenjana, ki ostane se en klic Acquire in vsaj kRetireSec (naslednji izhodni frame: gostitelj je izris
+	// prejsnjega frame-a takrat ze poslal GPU, preden jo dekoder spet dobi). Cas, ker predvajalnik klice vec
+	// instanc iste scene v istem frame-u.
+	static const int kRetire          = 1;
+	static constexpr double kRetireSec = 0.008;
+	static const int kSlots           = 3;
 	static const int kCache  = 16;
+
 
 	enum SlotState
 	{
@@ -111,6 +116,7 @@ private:
 		std::atomic< int > frame{ -1 };// nit ga bere tudi pri slotih, ki jih GL nit sprosca
 		__CVBuffer* pb   = nullptr;
 		long retiredAt   = 0;
+		double retiredTime = 0.0;
 	};
 	struct CacheEntry
 	{
@@ -135,6 +141,7 @@ private:
 	std::atomic< bool > cancel{ false };
 	std::atomic< int > state{ STARTING };
 	std::atomic< int > want{ 0 };// zahtevana slicica | naslednja << 16 (GL nit -> nit)
+	std::atomic< long > requestCount{ 0 };// stevec klicev Acquire (nit: seja sele ob prvi zahtevi, zapre se v mirovanju)
 	int nFrames = 1;             // stevilo slicic (nit ga nastavi pred RUNNING)
 	std::atomic< long > decodedCount{ 0 };
 	std::atomic< long > errorCount{ 0 };
