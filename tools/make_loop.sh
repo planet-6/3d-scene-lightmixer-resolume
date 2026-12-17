@@ -236,10 +236,10 @@ grep -E 'MB/s|preverba|konec|OPOZORILO' "$WORK/build.log" | sed 's/^/  /'
 # izpusceni odboji zunaj izreza, z namigom po razlogu (lanim_tool.py: report.json ratio_skipped)
 SKIPPED=$("${PY[@]}" -c '
 import json, sys
-hint = {"static_core": "pass nima gibanja v jedru: vecji izrez ali --anim-passes",
-        "zero_ratio": "gibanje odboja je pod pragom suma izvidnika (verjetno komaj vidno); vecji izrez ne pomaga"}
+hint = {"static_core": "pass nima gibanja v izrezu jedra; glej sliko nacrta (izrez je iz lanim_plan.py)",
+        "zero_ratio": "F-test izvidnika ni potrdil gibanja odboja"}
 for name, why in sorted(json.load(open(sys.argv[1]))["ratio_skipped"].items()):
-    print("         %s: %s" % (name, hint.get(why, why)))' "$WORK/build/report.json" 2>/dev/null)
+    print("         %s: %s" % (name, hint.get(why, why)))' "$WORK/build/report.json" 2>> "$WORK/build.log")
 REPORT_OK=$?
 rm -rf "$WORK/build/comp" "$WORK/build/dc_in" "$WORK/build/dc_den"
 
@@ -251,7 +251,8 @@ echo "  renderji (lahko jih pobrises, ko je paket dober): $SC $BA $CO"
 echo "  dnevniki: $WORK"
 if [ "$REPORT_OK" != 0 ]; then
     echo
-    echo "  POZOR: ne preberem $WORK/build/report.json: izpuscenih odbojev ne morem nasteti, preveri vrstice OPOZORILO zgoraj"
+    echo "  POZOR: ne preberem $WORK/build/report.json ($(tail -1 "$WORK/build.log")):"
+    echo "         izpuscenih odbojev ne morem nasteti, preveri vrstice OPOZORILO zgoraj"
 elif [ -n "$SKIPPED" ]; then
     echo
     echo "  POZOR: odboj zunaj izreza je v paketu STATICEN za te passe (preveri v Areni):"
