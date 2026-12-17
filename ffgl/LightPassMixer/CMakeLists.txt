@@ -7,7 +7,7 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "")
 # Razlicica plugina: en vir za Info.plist (CFBundleShortVersionString, CFBundleVersion) in za
 # tools/make_release.sh, ki preveri, da se ujema z oznako izdaje.
-project(LightPassMixer VERSION 4.1.1 LANGUAGES C CXX OBJCXX)
+project(LightPassMixer VERSION 4.2.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,8 @@ set_source_files_properties(${FFGL_SDK}/FFGLSDK.cpp PROPERTIES COMPILE_OPTIONS "
 
 add_library(LightPassMixer MODULE
   src/LightPassMixer.cpp
+  src/LanimFile.cpp
+  src/LoopPlayer.cpp
   src/LpackFile.cpp
   src/SceneCache.cpp
   src/BeatClock.cpp
@@ -30,7 +32,7 @@ add_library(LightPassMixer MODULE
 target_include_directories(LightPassMixer PRIVATE ${FFGL_SDK} src)
 target_compile_definitions(LightPassMixer PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION $<$<CONFIG:Release>:NDEBUG=1>)
 target_compile_options(LightPassMixer PRIVATE -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations)
-target_link_libraries(LightPassMixer PRIVATE "-framework OpenGL" "-framework AppKit")
+target_link_libraries(LightPassMixer PRIVATE "-framework OpenGL" "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface")
 set_target_properties(LightPassMixer PROPERTIES
   OUTPUT_NAME "Planet6 LightPassMixer"
   BUNDLE TRUE
@@ -47,17 +49,19 @@ add_custom_command(TARGET LightPassMixer POST_BUILD
 
 # Testni host: nalozi bundle prek plugMain v nevidnem OpenGL 4.1 kontekstu,
 # preveri sliko in meri cas GPU/CPU ter pomnilnik.
-add_executable(lpm_harness ../harness/lpm_harness.mm src/BeatClock.cpp)
+add_executable(lpm_harness ../harness/lpm_harness.mm src/BeatClock.cpp src/LanimFile.cpp src/LpackFile.cpp src/LoopPlayer.cpp)
 target_include_directories(lpm_harness PRIVATE ${FFGL_SDK} src)
 target_compile_definitions(lpm_harness PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION)
 target_compile_options(lpm_harness PRIVATE -O2 -Wall -Wno-deprecated-declarations)
-target_link_libraries(lpm_harness PRIVATE "-framework OpenGL" "-framework Foundation")
+target_link_libraries(lpm_harness PRIVATE "-framework OpenGL" "-framework Foundation" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface")
 set_target_properties(lpm_harness PROPERTIES OSX_ARCHITECTURES "arm64")
 
 # Debug razlicica samo za test: SDK z FFGL_DEBUG po vsakem klicu preveri,
 # da plugin pusti GL v privzetem stanju (assert). Ne namescaj v Areno.
 add_library(LightPassMixerDebug MODULE
   src/LightPassMixer.cpp
+  src/LanimFile.cpp
+  src/LoopPlayer.cpp
   src/LpackFile.cpp
   src/SceneCache.cpp
   src/BeatClock.cpp
@@ -66,7 +70,7 @@ add_library(LightPassMixerDebug MODULE
 target_include_directories(LightPassMixerDebug PRIVATE ${FFGL_SDK} src)
 target_compile_definitions(LightPassMixerDebug PRIVATE TARGET_OS_MAC=1 GL_SILENCE_DEPRECATION FFGL_DEBUG=1)
 target_compile_options(LightPassMixerDebug PRIVATE -O1 -g -UNDEBUG -Wno-deprecated-declarations)
-target_link_libraries(LightPassMixerDebug PRIVATE "-framework OpenGL" "-framework AppKit")
+target_link_libraries(LightPassMixerDebug PRIVATE "-framework OpenGL" "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface")
 set_target_properties(LightPassMixerDebug PROPERTIES
   OUTPUT_NAME "Planet6 LightPassMixer Debug"
   BUNDLE TRUE

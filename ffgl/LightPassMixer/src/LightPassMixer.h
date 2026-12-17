@@ -30,6 +30,7 @@
 #include <string>
 
 #include "Effects.h"
+#include "LoopPlayer.h"
 #include "SceneCache.h"
 
 struct MixTarget;// vmesna tekstura dvoprehodnega mesanja (LightPassMixer.cpp)
@@ -43,7 +44,7 @@ public:
 
 	// ---- postavitev parametrov v4 (po funkciji, ne po skupini; glej tools/params_v4.txt)
 	//  1. vrh (brez skupine):    Scene, Master, Blackout, Fade, All Color (RGB), All Color Mix,
-	//                            Scene Fade (+1 skrito rezervno mesto)
+	//                            Scene Fade, Loop (nekdanje rezervno mesto)
 	//  2. trakovi (brez skupine): za vsako od 8 skupin Dimmer in pod njim barva (HSBA)
 	//  3. skupina "FX A", "FX B": nastavitve efekta (+2 rezervni), nato 8 stikal clanstva
 	//  4. skupina "Color FX":    nastavitve barvnega FX, Color A in B (RGB, +2 rezervni), nato 8 stikal
@@ -60,7 +61,7 @@ public:
 		P_ALL_B,
 		P_ALL_MIX,// 0 = vsaka skupina svojo barvo, 100 = vse skupine splosno barvo (mesanje v OKLab)
 		P_SCENE_FADE,// pretapljanje ob menjavi scene v sekundah (0 = rez); nekdanje "Spare 1"
-		P_TOP_SPARE2,// rezervirano, skrito, brez ucinka
+		P_LOOP,      // animiran loop (.lanim poleg .lpack) vklopljen; nekdanje skrito "Spare 2"
 		P_TOP_COUNT
 	};
 	// ---- trak skupine (8x): dimmer in barvni izbirnik (Arena ga narise za 4 zaporedne H/S/B/A)
@@ -184,6 +185,39 @@ private:
 	void DrawPasses( int count, int prevCount, int soft, float dither, const OutputTarget& out, float offX = 0.0f, float offY = 0.0f );
 
 	float V( unsigned int id ) const { return values[ id ].load( std::memory_order_relaxed ); }
+
+	// ---- animiran loop (.lanim poleg .lpack). Vse spodaj tece samo, ko je Loop vklopljen in ima scena .lanim;
+	// staticen paket (ali Loop izklopljen) ne dobi ne niti, ne seje dekoderja, ne shaderja, izris je enak kot v4.1.
+	void UpdateLoop( double nowSec );// toplo: primerjave; zagon, ustavitev in priprava so hladni
+	void StartLoop();                // hladno: .lanim ob paketu? zazene predvajalnik (nit bere in preverja)
+	void StopLoop();                 // hladno: ustavi nit in sejo, sprosti povrsine (GL nit)
+	bool LoopReady( std::string& why );// hladno: animProgram in tabele pravokotnikov (enkrat na .lanim)
+	int SplitAnim( int count );      // toplo: prizgane luci -> animirane (animData) in ostale (staticData)
+	int AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC );// toplo: slicica loopa za ta frame ali -1
+	void DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, float offX, float offY );
+	void DrawScene( int count, int prevCount, int soft, float dither, const OutputTarget& out, int animFrame, GLuint texY, GLuint texC,
+					float offX = 0.0f, float offY = 0.0f );
+	lpm::LoopPlayer* loop = nullptr;
+	const lpm::SharedScene* loopScene = nullptr;// scena zadnjega poskusa (en poskus na sceno in vklop)
+	uint64_t loopSceneSig = 0;
+	bool loopLive    = false;// predvajalnik tece in tabele so v animProgram
+	double loopStart = 0.0;  // zacetek prostega teka (s)
+	unsigned char layerAnim[ kMaxLayers ];// sloj ima animiran ostanek (po indeksu sloja paketa)
+	float animData[ kMaxLayers * 4 ];
+	float staticData[ kMaxLayers * 4 ];
+	int animCount     = 0;
+	int staticCount   = 0;
+	int lastAnimFrame = -1;// slicica loopa zadnjega izrisa (-1 = staticen izris): del kljuca predpomnilnika
+	GLuint animProgram      = 0;
+	GLint locAnimLights     = -1;
+	GLint locAnimCount      = -1;
+	GLint locAnimStatic     = -1;
+	GLint locAnimStaticCount = -1;
+	GLint locAnimPrevLights = -1;
+	GLint locAnimPrevCount  = -1;
+	GLint locAnimSoft       = -1;
+	GLint locAnimDither     = -1;
+	GLint locAnimFragOffset = -1;
 
 	// Vrednosti vseh float parametrov (indeks = id). Atomic: setterji tecejo v drugi niti.
 	std::atomic< float > values[ kNumParams ];

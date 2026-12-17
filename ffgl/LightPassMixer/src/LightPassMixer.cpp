@@ -4,6 +4,7 @@
 #include "Effects.h"
 
 #include <OpenGL/OpenGL.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -111,6 +112,126 @@ void main()
 }
 )GLSL";
 static const char* const kFragmentShader[] = { kMixDecl, kOutputHelpers, kMixMain };
+
+// Animiran loop (.lanim): isti izhod kot kMixMain, animirani sloji (uAnimLights) pa so DC iz paketa + ostanek iz
+// atlasa dekodirane slicice (raziskava, rezultata 15 in 17; formula orodja blender/anim/lanim_preview.py):
+//   p = piksel paketa (od zgoraj); v prvem pravokotniku sloja, ki vsebuje u = (p - izvor) * merilo (razsirjen za
+//   1 teksel), bilinearno vzorcimo ravnini atlasa, mrtva cona na kodah (|koda - 512| <= uDeadZone -> 512),
+//   YCbCr (BT.709, poln razpon) -> RGB, x emax = E; E == 0: DC, sicer peak * clamp((DC / peak)^(1/2,4) + E)^2,4;
+//   razmerje odboja (ratio): + DC * vmax * (Y - 512) / 511; nato max(0, .).
+// Ostali sloji (uLights) in stara scena med pretapljanjem (uPrev) kot v kMixMain. Uporablja se samo, ko je
+// prizgan vsaj en animiran sloj; sicer plugin risi s kMixMain (staticna pot je nespremenjena).
+static const char* kAnimDecl = R"GLSL(#version 410 core
+uniform sampler2DArray uPasses;
+uniform sampler2DArray uPrev;
+uniform sampler2DRect uAtlasY;
+uniform sampler2DRect uAtlasC;
+uniform vec4 uLights[ 64 ];
+uniform vec4 uPrevLights[ 64 ];
+uniform vec4 uAnimLights[ 64 ];
+uniform int uCount;
+uniform int uPrevCount;
+uniform int uAnimCount;
+uniform int uSoft;
+uniform float uDither;
+uniform vec2 uFragOffset;
+uniform vec4 uLayerCurve[ 64 ];// po indeksu sloja: emax, peak, prvi pravokotnik, stevilo
+uniform vec4 uLayerRatio[ 64 ];// po indeksu sloja: vmax, prvi pravokotnik, stevilo, 0
+uniform vec4 uRectBox[ 128 ];  // rx - 1, ry - 1, rx + rw + 1, ry + rh + 1 (teksli ploscice)
+uniform vec4 uRectXf[ 128 ];   // izvor x, y (piksli paketa), merilo, 0
+uniform vec4 uRectOff[ 128 ];  // ax - rx, ay - ry (premik v atlas), 0, 0
+uniform vec2 uPackSize;
+uniform float uChromaScale;    // 0,5 pri 4:2:0, 1 pri 4:4:4
+uniform float uDeadZone;
+in vec2 vUV;
+out vec4 fragColor;
+)GLSL";
+
+static const char* kAnimMain = R"GLSL(
+const float kCode = 65535.0 / 64.0;// R16 normaliziran -> 10-bit koda (vrednost v zgornjih 10 bitih)
+const float KR    = 0.2126;
+const float KB    = 0.0722;
+const float KG    = 1.0 - KR - KB;
+
+float deadZone( float c )
+{
+	return abs( c - 512.0 ) <= uDeadZone ? 512.0 : c;
+}
+
+void main()
+{
+	vec2 pk  = vec2( vUV.x, 1.0 - vUV.y ) * uPackSize;
+	vec3 acc = vec3( 0.0 );
+	for( int i = 0; i < uAnimCount; ++i )
+	{
+		vec4 L   = uAnimLights[ i ];
+		int l    = int( L.w );
+		vec3 dc  = texture( uPasses, vec3( vUV, L.w ) ).rgb;
+		vec4 cv  = uLayerCurve[ l ];
+		vec3 o   = dc;
+		int r0   = int( cv.z );
+		int r1   = r0 + int( cv.w );
+		for( int r = r0; r < r1; ++r )
+		{
+			vec4 xf = uRectXf[ r ];
+			vec2 u  = ( pk - xf.xy ) * xf.z;
+			vec4 b  = uRectBox[ r ];
+			if( all( greaterThanEqual( u, b.xy ) ) && all( lessThan( u, b.zw ) ) )
+			{
+				vec2 a  = u + uRectOff[ r ].xy;
+				float y = deadZone( texture( uAtlasY, a ).r * kCode );
+				vec2 c  = texture( uAtlasC, a * uChromaScale ).rg * kCode;
+				c       = vec2( deadZone( c.x ), deadZone( c.y ) );
+				if( y != 512.0 || c.x != 512.0 || c.y != 512.0 )
+				{
+					vec3 e  = ( vec3( y, c ) - 512.0 ) / 511.0;// Y, Cb, Cr
+					float R = e.x + 2.0 * ( 1.0 - KR ) * e.z;
+					float B = e.x + 2.0 * ( 1.0 - KB ) * e.y;
+					vec3 E  = vec3( R, ( e.x - KR * R - KB * B ) / KG, B ) * cv.x;
+					o       = cv.y * pow( clamp( pow( clamp( dc / cv.y, 0.0, 1.0 ), vec3( 1.0 / 2.4 ) ) + E, 0.0, 1.0 ), vec3( 2.4 ) );
+				}
+				break;
+			}
+		}
+		vec4 rv = uLayerRatio[ l ];
+		r0      = int( rv.y );
+		r1      = r0 + int( rv.z );
+		for( int r = r0; r < r1; ++r )
+		{
+			vec4 xf = uRectXf[ r ];
+			vec2 u  = ( pk - xf.xy ) * xf.z;
+			vec4 b  = uRectBox[ r ];
+			if( all( greaterThanEqual( u, b.xy ) ) && all( lessThan( u, b.zw ) ) )
+			{
+				float y = deadZone( texture( uAtlasY, u + uRectOff[ r ].xy ).r * kCode );
+				o += dc * ( ( y - 512.0 ) / 511.0 * rv.x );
+				break;
+			}
+		}
+		acc += L.rgb * max( o, 0.0 );
+	}
+	for( int i = 0; i < uCount; ++i )
+	{
+		vec4 L = uLights[ i ];
+		acc += L.rgb * texture( uPasses, vec3( vUV, L.w ) ).rgb;
+	}
+	for( int i = 0; i < uPrevCount; ++i )
+	{
+		vec4 L = uPrevLights[ i ];
+		acc += L.rgb * texture( uPrev, vec3( vUV, L.w ) ).rgb;
+	}
+	if( uSoft != 0 )
+		acc = softShoulder( acc );
+	vec3 outc = srgbEncode( acc );
+	if( uDither > 0.0 )
+	{
+		uvec2 q = uvec2( gl_FragCoord.xy + uFragOffset );
+		outc += ( hash12( q ) + hash12( q + uvec2( 7919u, 104729u ) ) - 1.0 ) * uDither;
+	}
+	fragColor = vec4( outc, 1.0 );
+}
+)GLSL";
+static const char* const kAnimFragmentShader[] = { kAnimDecl, kOutputHelpers, kAnimMain };
 
 // Dvoprehodno mesanje, 1. prehod: vsota prizganih passov v locljivosti paketa (en fragment = en tekstel,
 // texelFetch brez filtriranja), v vmesno teksturo RGBA32F. Linearno filtriranje je linearno, zato je
@@ -365,6 +486,27 @@ static void ReleaseMix( MixTarget* m )
 		}
 }
 
+// Samo za test (lpm_harness, prek dlsym), Arena tega ne klice: animiran loop. LpmTestSetLoopFrame(f >= 0)
+// zahteva slicico f (namesto proste ure), -1 = prosti tek. LpmTestLoopStatus: slicica zadnjega animiranega
+// izrisa (-1 = staticen), zivi predvajalniki, niti in seje dekoderja. LpmTestLoopFault: vbrizgana napaka.
+static std::atomic< int > g_testLoopFrame{ -1 };
+static std::atomic< int > g_statLoopFrame{ -1 };
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestSetLoopFrame( int frame )
+{
+	g_testLoopFrame.store( frame, std::memory_order_relaxed );
+}
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestLoopStatus( int* frame, int* live, int* threads, int* sessions )
+{
+	*frame    = g_statLoopFrame.load();
+	*live     = lpm::LoopPlayer::LiveCount();
+	*threads  = lpm::LoopPlayer::ThreadCount();
+	*sessions = lpm::LoopPlayer::SessionCount();
+}
+extern "C" __attribute__( ( visibility( "default" ) ) ) void LpmTestLoopFault( int kind )
+{
+	lpm::LoopPlayer::SetTestFault( kind );
+}
+
 // Nacin skupne ure v log (hladno: samo ob spremembi, enkrat za vse instance). Brez tega bi FX
 // tiho tekli po privzetih 120 BPM, ce host ne poslje SetBeatInfo, in test pri 120 ne bi nic dokazal.
 static void ReportClockMode( int mode, float freeBpm, float rawBpm, float rawPhase )
@@ -467,6 +609,9 @@ LightPassMixer::LightPassMixer()
 	std::fill( lastLights, lastLights + kMaxLayers * 4, 0.0f );
 	std::fill( groupFirst, groupFirst + kMaxGroups, 0 );
 	std::fill( groupSize, groupSize + kMaxGroups, 0 );
+	std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
+	std::fill( animData, animData + kMaxLayers * 4, 0.0f );
+	std::fill( staticData, staticData + kMaxLayers * 4, 0.0f );
 	for( int p = 0; p < kPaletteCount; ++p )
 		for( int s = 0; s < kPalettes[ p ].count; ++s )
 			paletteLab[ p ][ s ] = HexToOklab( kPalettes[ p ].hex[ s ] );
@@ -479,7 +624,7 @@ LightPassMixer::LightPassMixer()
 	AddRgbParam( P_ALL_R, "All Color", 1.0f, 1.0f, 1.0f, nullptr );
 	AddRangedParam( P_ALL_MIX, "All Color Mix", 0.0f, 0.0f, 100.0f );
 	AddRangedParam( P_SCENE_FADE, "Scene Fade", 1.0f, 0.0f, 10.0f );// v4.1: na mestu "Spare 1"
-	AddSpareParam( P_TOP_SPARE2, "Spare 2", nullptr );
+	AddToggleParam( P_LOOP, "Loop", true, nullptr );// v4.2: na mestu "Spare 2"; brez .lanim brez ucinka
 
 	// ---- 2. trakovi: dimmer skupine in tik pod njim njena barva (vedno vidno, brez skupine)
 	for( int g = 0; g < kMaxGroups; ++g )
@@ -618,6 +763,8 @@ FFResult LightPassMixer::InitGL( const FFGLViewportStruct* vp )
 
 void LightPassMixer::ReleaseScene()
 {
+	StopLoop();
+	loopScene = nullptr;
 	lpm::SceneCache::Release( nextScene );
 	lpm::SceneCache::Release( scene );
 	lpm::SceneCache::Release( prevScene );
@@ -644,6 +791,9 @@ FFResult LightPassMixer::DeInitGL()
 	if( upProgram )
 		glDeleteProgram( upProgram );
 	sumProgram = upProgram = 0;
+	if( animProgram )
+		glDeleteProgram( animProgram );
+	animProgram = 0;
 	if( program )
 		glDeleteProgram( program );
 	if( copyProgram )
@@ -1228,6 +1378,15 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	}
 	const int soft     = V( OutId( O_TONEMAP ) ) > 0.5f ? 1 : 0;
 	const float dither = V( OutId( O_DITHER ) ) > 0.5f ? 1.0f / 255.0f : 0.0f;
+	// Animiran loop: samo s predvajalnikom (Loop vklopljen in .lanim ob paketu) in prizganim animiranim slojem;
+	// sicer animFrame -1 in vse spodaj je enako kot v4.1 (slicica loopa je del kljuca predpomnilnika)
+	UpdateLoop( nowSec );
+	int animFrame = -1;
+	GLuint atlasY = 0, atlasC = 0;
+	if( loopLive && SplitAnim( count ) > 0 )
+		animFrame = AnimFrame( nowSec, gap, atlasY, atlasC );
+	if( loop )
+		g_statLoopFrame.store( animFrame, std::memory_order_relaxed );
 
 	// med pretapljanjem se slika spreminja vsak frame: brez predpomnilnika. Prav tako ne med prvim
 	// nalaganjem scene po pasovih, ko ni nobene prizgane luci na GPU (count 0: se noben cel sloj ali vse
@@ -1235,20 +1394,22 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	// in bi tudi dinamicen look po nakljucju casa diska zasedel predpomnilnik (4 B/piksel)
 	const bool loadingBlack = scene && scene->banded && !announcedReady && count == 0;
 	const bool same = !prevScene && !loadingBlack && count == lastCount && soft == lastSoft && dither == lastDither && tex == lastTex &&
-					  std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
-	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev
+					  animFrame == lastAnimFrame && std::memcmp( lightsData, lastLights, sizeof( float ) * 4 * (size_t)count ) == 0;
+	// toplo: samo primerjave; GL stanje hosta bere samo, ce bi dvoprehodno prislo v postev (animiran izris je
+	// vedno enoprehoden)
 	OutputTarget out;
-	twoPassNow = UpdateMixTarget( !same || !cacheValid, count, same ? 0 : prevCount, nowSec, out );
+	twoPassNow = UpdateMixTarget( ( !same || !cacheValid ) && animFrame < 0, count, same ? 0 : prevCount, nowSec, out );
 	if( !same )
 	{
 		// Luci se spreminjajo: risemo naravnost v hostov FBO, predpomnilnik ni vec veljaven
 		std::memcpy( lastLights, lightsData, sizeof( float ) * 4 * (size_t)count );
-		lastCount  = count;
-		lastSoft   = soft;
-		lastDither = dither;
-		lastTex    = tex;
-		cacheValid = false;
-		DrawPasses( count, prevCount, soft, dither, out );
+		lastCount     = count;
+		lastSoft      = soft;
+		lastDither    = dither;
+		lastTex       = tex;
+		lastAnimFrame = animFrame;
+		cacheValid    = false;
+		DrawScene( count, prevCount, soft, dither, out, animFrame, atlasY, atlasC );
 		return FF_SUCCESS;
 	}
 
@@ -1261,7 +1422,7 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 			glBindFramebuffer( GL_FRAMEBUFFER, pGL->HostFBO );
 			OutputTarget host = out;
 			host.fbo          = pGL->HostFBO;// kot zgoraj: izris gre v hostov FBO
-			DrawPasses( count, 0, soft, dither, host );
+			DrawScene( count, 0, soft, dither, host, animFrame, atlasY, atlasC );
 			return FF_SUCCESS;
 		}
 		glBindFramebuffer( GL_FRAMEBUFFER, cacheFbo );
@@ -1270,7 +1431,7 @@ FFResult LightPassMixer::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 		cache.fbo     = cacheFbo;
 		cache.w       = cacheW;
 		cache.h       = cacheH;
-		DrawPasses( count, 0, soft, dither, cache, (float)vx, (float)vy );
+		DrawScene( count, 0, soft, dither, cache, animFrame, atlasY, atlasC, (float)vx, (float)vy );
 		glBindFramebuffer( GL_FRAMEBUFFER, pGL->HostFBO );
 		glViewport( vx, vy, (GLsizei)currentViewport.width, (GLsizei)currentViewport.height );
 		cacheValid = true;
@@ -1366,7 +1527,279 @@ void LightPassMixer::DrawPasses( int count, int prevCount, int soft, float dithe
 	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
 	glUseProgram( 0 );
 }
+// Animiran sloj ali ne: prizgane luci (lightsData, vrstni red ohranjen) razdeli na animirane in ostale
+int LightPassMixer::SplitAnim( int count )
+{
+	animCount   = 0;
+	staticCount = 0;
+	for( int i = 0; i < count; ++i )
+	{
+		const float* L = lightsData + i * 4;
+		float* d       = layerAnim[ (int)L[ 3 ] ] ? animData + 4 * animCount++ : staticData + 4 * staticCount++;
+		d[ 0 ]         = L[ 0 ];
+		d[ 1 ]         = L[ 1 ];
+		d[ 2 ]         = L[ 2 ];
+		d[ 3 ]         = L[ 3 ];
+	}
+	return animCount;
+}
+
+// Prosti tek: slicica = cas od zacetka x fps (po modulu); naslednja = ob naslednjem izhodnem frame-u (cas tega
+// frame-a kot ocena), da jo nit dekodira vnaprej. Vrne prikazano slicico ali -1 (se nobene: staticen izris).
+int LightPassMixer::AnimFrame( double nowSec, double frameDt, GLuint& texY, GLuint& texC )
+{
+	const lpm::LanimInfo& li = loop->Info();
+	const int forced         = g_testLoopFrame.load( std::memory_order_relaxed );
+	int frame = 0, next = 0;
+	if( forced >= 0 )
+		frame = next = forced % li.frames;
+	else
+	{
+		const double t  = std::max( nowSec - loopStart, 0.0 ) * li.fps;
+		const double dt = std::min( std::max( frameDt, 1.0 / 240.0 ), 0.1 ) * li.fps;
+		frame           = (int)std::fmod( t, (double)li.frames );
+		next            = (int)std::fmod( t + dt, (double)li.frames );
+	}
+	int shown = -1;
+	if( !loop->Acquire( frame, next, texY, texC, shown ) )
+		return -1;
+	return shown;
+}
+
+void LightPassMixer::DrawScene( int count, int prevCount, int soft, float dither, const OutputTarget& out, int animFrame, GLuint texY,
+								GLuint texC, float offX, float offY )
+{
+	if( animFrame >= 0 )
+		DrawAnimPasses( prevCount, soft, dither, texY, texC, offX, offY );
+	else
+		DrawPasses( count, prevCount, soft, dither, out, offX, offY );
+}
+
+// Animiran izris (en prehod, v trenutni FBO in viewport): animirani sloji z ostankom iz atlasa, ostali kot v4.1
+void LightPassMixer::DrawAnimPasses( int prevCount, int soft, float dither, GLuint texY, GLuint texC, float offX, float offY )
+{
+	glUseProgram( animProgram );
+	if( animCount > 0 )
+		glUniform4fv( locAnimLights, animCount, animData );
+	if( staticCount > 0 )
+		glUniform4fv( locAnimStatic, staticCount, staticData );
+	if( prevCount > 0 )
+		glUniform4fv( locAnimPrevLights, prevCount, prevData );
+	glUniform1i( locAnimCount, animCount );
+	glUniform1i( locAnimStaticCount, staticCount );
+	glUniform1i( locAnimPrevCount, prevCount );
+	glUniform1i( locAnimSoft, soft );
+	glUniform1f( locAnimDither, dither );
+	glUniform2f( locAnimFragOffset, offX, offY );
+	glActiveTexture( GL_TEXTURE3 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, texC );
+	glActiveTexture( GL_TEXTURE2 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, texY );
+	// enota 1 ima vedno veljavno teksturo (kot DrawPasses): stara scena, scena, ki se nalaga, ali trenutna
+	glActiveTexture( GL_TEXTURE1 );
+	glBindTexture( GL_TEXTURE_2D_ARRAY, prevCount > 0 ? prevScene->tex : ( warmTex ? warmTex : lastTex ) );
+	glActiveTexture( GL_TEXTURE0 );
+	glBindTexture( GL_TEXTURE_2D_ARRAY, lastTex );
+	glBindVertexArray( vao );
+	glDrawArrays( GL_TRIANGLES, 0, 3 );
+	glBindVertexArray( 0 );
+	// privzeto stanje, kot zahteva FFGL
+	glActiveTexture( GL_TEXTURE3 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, 0 );
+	glActiveTexture( GL_TEXTURE2 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, 0 );
+	glActiveTexture( GL_TEXTURE1 );
+	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+	glActiveTexture( GL_TEXTURE0 );
+	glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+	glUseProgram( 0 );
+}
 // PERF-HOT-END
+
+// ------------------------------------------------------------------ animiran loop (hladno)
+
+// Vsak frame: ena primerjava, ko ni nicesar za narediti (staticen paket ali Loop izklopljen). Predvajalnik se
+// zazene enkrat na sceno (in vklop Loop), ko je scena v celoti na GPU; napaka ostane do nove scene ali vklopa.
+// Ob menjavi scene se predvajalnik stare scene ustavi takoj: med pretapljanjem (Scene Fade) je stara scena
+// staticna (njeno casovno povprecje), nova zacne animacijo, ko je njen predvajalnik pripravljen (nacrt, P4 v1).
+void LightPassMixer::UpdateLoop( double nowSec )
+{
+	const bool on = V( P_LOOP ) > 0.5f && scene && scene->Ready();
+	if( !on )
+	{
+		if( loop || loopScene )
+		{
+			StopLoop();
+			loopScene = nullptr;
+		}
+		return;
+	}
+	if( scene != loopScene || scene->sig != loopSceneSig )
+	{
+		StopLoop();
+		loopScene    = scene;
+		loopSceneSig = scene->sig;
+		StartLoop();
+		return;
+	}
+	if( !loop )
+		return;
+	// napaka kadar koli (tudi med predvajanjem: dekoder, izgubljena seja, vezava v GL): ena vrstica v log,
+	// viri se sprostijo, scena ostane staticna do nove scene ali ponovnega vklopa Loop
+	const int st = loop->GetState();
+	if( st == lpm::LoopPlayer::FAILED )
+	{
+		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + loop->Error() ).c_str() );
+		StopLoop();
+		return;
+	}
+	if( loopLive || st != lpm::LoopPlayer::RUNNING )
+		return;
+	std::string why;
+	if( !LoopReady( why ) )
+	{
+		FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop for " + scene->path + " disabled, drawing the static scene: " + why ).c_str() );
+		StopLoop();
+		return;
+	}
+	loopLive  = true;
+	loopStart = nowSec;
+	int animated = 0;
+	for( int l = 0; l < kMaxLayers; ++l )
+		animated += layerAnim[ l ] ? 1 : 0;
+	const lpm::LanimInfo& li = loop->Info();
+	FFGLLog::LogToHost( ( "Planet6 LightPassMixer: loop ready for " + scene->path + ": " + std::to_string( li.frames ) + " frames at " +
+						  std::to_string( li.fps ) + " fps, " + std::to_string( animated ) + " animated passes, " + li.profile + " (" +
+						  std::to_string( loop->Info().chroma ) + ")" )
+							.c_str() );
+}
+
+// .lanim ob paketu (isto ime, druga koncnica)? Brez njega nic (staticen paket). Nit preveri vezavo in ustvari sejo.
+void LightPassMixer::StartLoop()
+{
+	const std::string& lp = scene->path;
+	std::string base      = lp;
+	if( base.size() > 6 )
+	{
+		std::string ext = base.substr( base.size() - 6 );
+		for( char& c : ext )
+			c = (char)std::tolower( (unsigned char)c );
+		if( ext == ".lpack" )
+			base.resize( base.size() - 6 );
+	}
+	const std::string la = base + ".lanim";
+	struct stat st;
+	if( ::stat( la.c_str(), &st ) != 0 || !S_ISREG( st.st_mode ) )
+		return;
+	loop = new lpm::LoopPlayer();
+	loop->Start( la, lp, scene->file.Info() );
+}
+
+void LightPassMixer::StopLoop()
+{
+	if( loop )
+	{
+		lpm::LoopPlayer::Dispose( loop );// GL viri takoj, nit in seja v niti za pospravljanje (GL nit ne caka)
+		loop = nullptr;
+		g_statLoopFrame.store( -1, std::memory_order_relaxed );
+	}
+	loopLive    = false;
+	animCount   = 0;
+	staticCount = 0;
+	std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
+}
+
+// Tabele za animProgram (enkrat na .lanim): po indeksu sloja paketa krivulja in razpon pravokotnikov, pravokotniki
+// (core in ratio zaporedno po slojih). animProgram se prevede ob prvem .lanim (staticna instanca ga nima).
+bool LightPassMixer::LoopReady( std::string& why )
+{
+	const lpm::LanimInfo& li = loop->Info();
+	const lpm::LpackInfo& pi = scene->file.Info();
+	if( li.lpackWidth != scene->width || li.lpackHeight != scene->height || (int)pi.layers.size() != scene->layers )
+	{
+		why = "does not match the loaded scene";
+		return false;
+	}
+	std::vector< float > curve( kMaxLayers * 4, 0.0f ), ratio( kMaxLayers * 4, 0.0f );
+	std::vector< float > box, xf, off;
+	int n = 0;
+	std::fill( layerAnim, layerAnim + kMaxLayers, (unsigned char)0 );
+	for( int l = 0; l < (int)pi.layers.size() && l < kMaxLayers; ++l )
+		for( int kind = lpm::LANIM_CORE; kind <= lpm::LANIM_RATIO; ++kind )
+		{
+			const int first = n;
+			float emax = 0.0f, peak = 0.0f;
+			for( const lpm::LanimEntry& e : li.entries )
+			{
+				if( e.kind != kind || e.layer != pi.layers[ (size_t)l ] )
+					continue;
+				const float b[ 4 ] = { (float)e.rx - 1.0f, (float)e.ry - 1.0f, (float)( e.rx + e.rw ) + 1.0f, (float)( e.ry + e.rh ) + 1.0f };
+				const float x[ 4 ] = { (float)e.ox, (float)e.oy, e.scale, 0.0f };
+				const float o[ 4 ] = { (float)( e.ax - e.rx ), (float)( e.ay - e.ry ), 0.0f, 0.0f };
+				box.insert( box.end(), b, b + 4 );
+				xf.insert( xf.end(), x, x + 4 );
+				off.insert( off.end(), o, o + 4 );
+				emax = e.emax;
+				peak = e.peak;
+				++n;
+			}
+			if( n == first )
+				continue;
+			float* d = ( kind == lpm::LANIM_CORE ? curve.data() : ratio.data() ) + l * 4;
+			if( kind == lpm::LANIM_CORE )
+			{
+				d[ 0 ] = emax;
+				d[ 1 ] = peak;
+				d[ 2 ] = (float)first;
+				d[ 3 ] = (float)( n - first );
+				layerAnim[ l ] = 1;
+			}
+			else
+			{
+				d[ 0 ] = emax;// vmax
+				d[ 1 ] = (float)first;
+				d[ 2 ] = (float)( n - first );
+			}
+		}
+	if( n == 0 || n > 128 )
+	{
+		why = "no animated pass of this scene in the .lanim";
+		return false;
+	}
+	if( !animProgram )
+	{
+		animProgram = LinkProgram( kVertexShader, kAnimFragmentShader, 3 );
+		if( !animProgram )
+		{
+			why = "animation shader failed (see the shader error above)";
+			return false;
+		}
+		locAnimLights      = glGetUniformLocation( animProgram, "uAnimLights" );
+		locAnimCount       = glGetUniformLocation( animProgram, "uAnimCount" );
+		locAnimStatic      = glGetUniformLocation( animProgram, "uLights" );
+		locAnimStaticCount = glGetUniformLocation( animProgram, "uCount" );
+		locAnimPrevLights  = glGetUniformLocation( animProgram, "uPrevLights" );
+		locAnimPrevCount   = glGetUniformLocation( animProgram, "uPrevCount" );
+		locAnimSoft        = glGetUniformLocation( animProgram, "uSoft" );
+		locAnimDither      = glGetUniformLocation( animProgram, "uDither" );
+		locAnimFragOffset  = glGetUniformLocation( animProgram, "uFragOffset" );
+	}
+	glUseProgram( animProgram );
+	glUniform1i( glGetUniformLocation( animProgram, "uPasses" ), 0 );
+	glUniform1i( glGetUniformLocation( animProgram, "uPrev" ), 1 );
+	glUniform1i( glGetUniformLocation( animProgram, "uAtlasY" ), 2 );
+	glUniform1i( glGetUniformLocation( animProgram, "uAtlasC" ), 3 );
+	glUniform4fv( glGetUniformLocation( animProgram, "uLayerCurve" ), kMaxLayers, curve.data() );
+	glUniform4fv( glGetUniformLocation( animProgram, "uLayerRatio" ), kMaxLayers, ratio.data() );
+	glUniform4fv( glGetUniformLocation( animProgram, "uRectBox" ), n, box.data() );
+	glUniform4fv( glGetUniformLocation( animProgram, "uRectXf" ), n, xf.data() );
+	glUniform4fv( glGetUniformLocation( animProgram, "uRectOff" ), n, off.data() );
+	glUniform2f( glGetUniformLocation( animProgram, "uPackSize" ), (float)scene->width, (float)scene->height );
+	glUniform1f( glGetUniformLocation( animProgram, "uChromaScale" ), li.chroma == 420 ? 0.5f : 1.0f );
+	glUniform1f( glGetUniformLocation( animProgram, "uDeadZone" ), li.deadZone );
+	glUseProgram( 0 );
+	return true;
+}
 
 // Toplo (izven PERF-HOT): GL stanje hosta, ki ga dvoprehodno mesanje potrebuje, da je slika enaka kot
 // v enem prehodu. Klic samo, ko bi dvoprehodno sicer slo (kompozicija dovolj vecja, dovolj prizganih

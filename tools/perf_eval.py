@@ -133,6 +133,50 @@ def main():
         check("reload_growth_mb", round(d["footprint_reloaded_mb"] - d["footprint_loaded_mb"], 1), mem["reload_growth_mb"])
     check("lifecycle_growth_mb", res.get("lifecycle", {}).get("growth_mb"), mem["lifecycle_growth_mb"])
 
+    # Animiran loop: samo, ce je perf_check nasel testne pakete (renders/flag_loop/anim); sicer vidna oznaka
+    if "anim_skipped" in res:
+        info.append("anim: SKIPPED (no test packs in renders/flag_loop/anim)")
+    if "anim_reader" in res:
+        an = budget["anim"]
+        check("anim_reader.failed (good accepted, damaged rejected)", res["anim_reader"].get("failed"), 0)
+        ref_on, lanim_on, ref_off, lanim_off = (res.get(k, {}) for k in ("anim_hash_ref", "anim_hash_off45", "anim_hash_ref0", "anim_hash_loop0"))
+        scen = ("base", "master", "colors", "fx", "colfx", "flash", "tonemap", "blackout", "all")
+        same = lambda a, b: bool(a.get("all")) and all(a.get(k) == b.get(k) for k in scen)
+        clean = lambda d: d.get("process_fails", 1) + d.get("fallback_logs", 1)
+        check("anim identity: Loop on, animated groups off (all scenario hashes)", 0 if same(ref_on, lanim_on) else 1, 0)
+        check("anim identity: Loop off (all scenario hashes)", 0 if same(ref_off, lanim_off) else 1, 0)
+        check("anim identity runs: process_fails + fallback_logs", sum(clean(d) for d in (ref_on, lanim_on, ref_off, lanim_off)), 0)
+        check("anim Loop on run had a live player", 0 if lanim_on.get("blackout_loop", {}).get("players", 0) >= 1 else 1, 0)
+        lp = lanim_off.get("blackout_loop", {})
+        check("anim Loop off: players + threads + sessions", lp.get("players", 1) + lp.get("threads", 1) + lp.get("sessions", 1), 0)
+        for lab in ("anim_frames_soft", "anim_frames_sharp", "anim_frames_debug"):
+            d = res.get(lab, {})
+            check(lab + ".failed + fallback_logs", d.get("failed", 1) + d.get("fallback_logs", 1), 0)
+        for p in ("soft", "sharp"):
+            d = res.get("anim_accuracy_" + p, {})
+            check("anim_accuracy_%s.mean_abs_err (plugin vs tool formula)" % p, d.get("mean_abs_err"), an["mean_abs_err"])
+            check("anim_accuracy_%s.max_abs_err" % p, d.get("max_abs_err"), an["max_abs_err"])
+        for p in ("soft", "sharp"):
+            d = res.get("anim_player_" + p, {})
+            check("anim_player_%s.warmup_ok" % p, 0 if d.get("warmup_ok") == 1 else 1, 0)
+            check("anim_player_%s.late + shown_wrong + no_frame + decode_errors" % p,
+                  d.get("late", 1) + d.get("shown_wrong", 1) + d.get("no_frame", 1) + d.get("decode_errors", 1), 0)
+            check("anim_player_%s.gl_vs_ffmpeg_bad_px" % p, d.get("gl_vs_ffmpeg_bad_px") if d.get("gl_vs_ffmpeg_checked_px", 0) > 0 else None, 0)
+            check("anim_player_%s.integrity_bad" % p, d.get("integrity_bad") if d.get("integrity_checked", 0) > 0 else None, 0)
+            dm = d.get("decoder_footprint_mb")
+            check("anim_player_%s.decoder_footprint_mb" % p, dm, an["decoder_mb_" + p], ok=dm is not None and 0 < dm <= an["decoder_mb_" + p])
+            check("anim_player_%s.lifecycle_cycles" % p, 12 - d.get("lifecycle_cycles", 0), 0)
+            check("anim_player_%s.lifecycle_growth_mb" % p, d.get("lifecycle_growth_mb"), an["lifecycle_growth_mb"])
+            b = res.get("anim_bench_" + p, {})
+            lab = "anim_bench_" + p
+            check(lab + ".loop running", 0 if b.get("loop_start_frame", -1) >= 0 else 1, 0)
+            check(lab + ".frame_ratio (1080x1920)", b.get("frame_ratio"), an["frame_ratio_" + p])
+            check(lab + ".process_fails + fallback_logs + glerror", b.get("process_fails", 1) + b.get("fallback_logs", 1) + b.get("glerror", 1), 0)
+            check(lab + ".black_output (1 = black)", None if "out_mean_min" not in b else (1 if b["out_mean_min"] < MIN_OUT_MEAN else 0), 0)
+            check(lab + ".dynamic_frames_unchanged", (b["verify_frames"] - b["verify_changed"]) if "verify_frames" in b else None, 0)
+            if b:
+                info.append("%s: frame %.3f ms, floor %.3f ms" % (lab, b.get("frame_ms", 0), b.get("floor_frame_ms", 0)))
+
     ok = all(r["ok"] for r in rows)
     report = {"ok": ok, "pack_vram_mb": round(vram, 1), "checks": rows, "results": res}
     json.dump(report, open(os.path.join(PERF, "report.json"), "w"), indent=2)

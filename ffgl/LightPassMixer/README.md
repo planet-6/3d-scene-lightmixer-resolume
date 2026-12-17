@@ -102,6 +102,16 @@ The plugin writes to Arena's log, `~/Library/Logs/Resolume Arena/Resolume Arena 
 
 On a failed load a running clip keeps its current scene (`(keeping the current scene)` at the end of the line). After fixing the file, pick the same path again: it reloads when the last load failed or the file is newer.
 
+## Animated loops (.lanim, optional)
+
+A scene can move (a waving flag, a moving reflection) while every light stays live-mixable. The static mode is unchanged: a `.lpack` without a `.lanim` next to it gets nothing extra (no thread, no decoder session, no memory, no work), and its output is bit-identical to v4.1.1.
+
+- The animated scene's `.lpack` holds the **time mean** of every pass (it plays like any static pack). Next to it, `<scene>.lanim` holds the moving part: per pass, the difference to the mean inside tight rectangles around the motion, as an all-intra HEVC 10-bit atlas (4:2:0 for the **soft** profile, 4:4:4 for **sharp**), bound to the pack by a SHA-256 of its pixels.
+- `Loop` (top block, on by default) plays it. The plugin decodes with one hardware VideoToolbox session per instance (only when a `.lanim` is found), zero-copy into GL (IOSurface), and mixes each animated pass as `DC + residual` in a separate shader; other passes, the output cache and the two-pass mix work as before. Any error (missing hardware decoder, damaged file, `.lanim` of another pack) logs one line and the scene stays static.
+- Clock: free-running at the loop's fps (BPM sync is planned).
+- Making one: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; full resolution for sharp, 75 % for soft), with the denoise guides kept. Then `blender/anim/lanim_tool.py build` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`, and `lanim_tool.py check` verifies a pair. Typical size: soft ~2 MB, sharp ~6.4 MB per loop second.
+- Tests: `lpm_harness lanim` (reader accepts good and rejects damaged files), `loopplayer` (cadence, codes, memory, faults), `hashlooks` (bit-identity of the static path), `animframes` with `lanim_tool.py compare-plugin` (accuracy against the tool's formula).
+
 ## .lpack format (v1)
 
 - A 4096-byte ASCII header (see `export_pack.py`), then raw `GL_RGB9_E5` layers (4 bytes/pixel, rows bottom-up).
@@ -117,7 +127,7 @@ The panel is ordered **by function, not by group**: what you play is at the top 
 
 | Block (Arena group) | Parameters |
 |---|---|
-| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `All Color` (RGB picker), `All Color Mix` %, `Scene Fade` s (v4.1, "Cut" at 0) |
+| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `All Color` (RGB picker), `All Color Mix` %, `Scene Fade` s (v4.1, "Cut" at 0), `Loop` (v4.2, animated loop on/off; no effect without a `.lanim`) |
 | Strips (no group), 8 slots | `G<n> Dimmer` %, directly followed by `G<n> Color` (HSBA picker) |
 | `FX A`, `FX B` | `Form` (Chase, Wave, Pulse, Strobe, Ramp, Random), `Rate` (4 bars to 1/8 beat), `Size` %, `Phase` deg, `Width` %, `Dir` (Fwd, Back, Bounce, Out, In, Random), then 8 member toggles `G<n> FX A` |
 | `Color FX` | `Col Mode` (Static, Step, Fade), `Col Palette` (A-B, Rainbow, Fire, Ice, Neon, Sunset, Warm-Cool, RGB), `Col Rate`, `Col Phase` deg, `Col Size` %, `Color A` and `Color B` (RGB pickers), then 8 toggles `G<n> Col FX` |
@@ -133,7 +143,7 @@ UI rules:
 
 Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|group|visibility`):
 - Existing rows never change; new parameters go at the end (the `Output` block is last, so new global settings land there).
-- Each block has hidden **spare slots** (`Spare 2`, `FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
+- Each block has hidden **spare slots** (`FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`; the top block's spares became `Scene Fade` in v4.1 and `Loop` in v4.2). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
 - v3 replaced the v2 layout (grouped by group) and v4 added the RGB colours (12. 12. 2026), both before any show used them. Compositions saved with an older layout load with wrong values; re-create the clip.
 
 ### FX semantics
