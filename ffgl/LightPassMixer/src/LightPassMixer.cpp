@@ -1902,7 +1902,8 @@ void LightPassMixer::UpdateLoop( double nowSec, int animLit )
 		return;
 	}
 	if( sh->player != loop || sh->gen != gen )
-		return;// varovalo: predvajalnik se je med pripravo zamenjal, naslednji frame pripravi znova (loopLive ostane false)
+		return;// samo obramba, danes nedosegljivo (preparing in ref drzita predvajalnik): ce bi se zamenjal,
+			   // loopLive ostane false in naslednji frame LoopReady znova zapise tabele za novi predvajalnik
 	loopLive  = true;
 	loopKnown = true;
 	loopGen   = gen;

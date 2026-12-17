@@ -20,7 +20,7 @@
 #   --groups  skupine brez vprasanja (brez terminala se uporabi obstojeca <ime>.groups.json)
 #   --yes     brez vprasanja za oceno
 #   --fresh   pobrise prejsnje renderje tega profila (loop_scout, loop_base, loop_core_<profil>) in nacrt
-#   BLENDER, LPM_FFMPEG, LPM_FFPROBE (okolje) = poti do orodij (privzeto Blender.app in ffmpeg iz PATH ali Homebrew)
+#   BLENDER, LPM_FFMPEG, LPM_FFPROBE (okolje) = poti do orodij (privzeto Blender.app, ffmpeg najprej iz Homebrew, nato iz PATH)
 # Izhod: <mapa passov>/<ime .blend>_<profil>.lpack in .lanim; renderji v <mapa passov>/loop_{scout,base,core_<profil>}.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -233,8 +233,14 @@ mkdir -p "$WORK/build"
     --blend "$BLEND" --groups "$GROUPS_FILE" --ratio-passes "$RATIO" --fps "$FPS" --out "$OUT" --work "$WORK/build" > "$WORK/build.log" 2>&1 \
     || { tail -15 "$WORK/build.log"; die "gradnja se je ustavila (dnevnik $WORK/build.log)"; }
 grep -E 'MB/s|preverba|konec|OPOZORILO' "$WORK/build.log" | sed 's/^/  /'
-SKIPPED=$("${PY[@]}" -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1]))["ratio_skipped"]))' "$WORK/build/report.json" 2>/dev/null) \
-    || SKIPPED="(ne preberem $WORK/build/report.json: preveri vrstice OPOZORILO zgoraj)"
+# izpusceni odboji zunaj izreza, z namigom po razlogu (lanim_tool.py: report.json ratio_skipped)
+SKIPPED=$("${PY[@]}" -c '
+import json, sys
+hint = {"static_core": "pass nima gibanja v jedru: vecji izrez ali --anim-passes",
+        "zero_ratio": "gibanje odboja je pod pragom suma izvidnika (verjetno komaj vidno); vecji izrez ne pomaga"}
+for name, why in sorted(json.load(open(sys.argv[1]))["ratio_skipped"].items()):
+    print("         %s: %s" % (name, hint.get(why, why)))' "$WORK/build/report.json" 2>/dev/null)
+REPORT_OK=$?
 rm -rf "$WORK/build/comp" "$WORK/build/dc_in" "$WORK/build/dc_den"
 
 echo
@@ -243,9 +249,12 @@ echo "  nacrt: $PLAN.png, skupine: $BA/${STEM}_groups.png"
 echo "  v Areni: LightPass Mixer > Scene > $(basename "$OUT") (Loop je privzeto vklopljen)"
 echo "  renderji (lahko jih pobrises, ko je paket dober): $SC $BA $CO"
 echo "  dnevniki: $WORK"
-if [ -n "$SKIPPED" ]; then
+if [ "$REPORT_OK" != 0 ]; then
     echo
-    echo "  POZOR: odboj zunaj izreza je v paketu STATICEN za: $SKIPPED"
-    echo "         (pass nima gibanja v jedru; vecji izrez ali --anim-passes). Preveri v Areni."
+    echo "  POZOR: ne preberem $WORK/build/report.json: izpuscenih odbojev ne morem nasteti, preveri vrstice OPOZORILO zgoraj"
+elif [ -n "$SKIPPED" ]; then
+    echo
+    echo "  POZOR: odboj zunaj izreza je v paketu STATICEN za te passe (preveri v Areni):"
+    echo "$SKIPPED"
 fi
 exit 0
