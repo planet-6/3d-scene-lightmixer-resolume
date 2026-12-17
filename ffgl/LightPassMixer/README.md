@@ -44,6 +44,7 @@ Run these from the repo root, or give the full path to the scripts. Each script 
 B=/Applications/Blender.app/Contents/MacOS/Blender
 $B -b --python-exit-code 1 scene.blend --python blender/setup_passes.py                 # 1. passes + EXR output, saves the .blend
 $B -b scene.blend -f 1                                                                  # 2. render frame 1 (or F12 in Blender)
+$B -b --python-exit-code 1 scene.blend --python blender/group_lights.py -- --frame 1    # 2b. choose light groups (asks)
 $B -b --python-exit-code 1 scene.blend --python blender/verify_passes.py -- --frame 1   # 3. check, write scene.json
 $B -b --python-exit-code 1 scene.blend --python blender/export_pack.py                  # 4. write lightpass/scene.lpack
 ```
@@ -56,6 +57,14 @@ $B -b --python-exit-code 1 scene.blend --python blender/export_pack.py          
 
    Run it again after adding or renaming light groups or changing Render > Denoise.
 2. Render one frame. The main image goes to your output path; the bundle uses only the EXR.
+
+   2b. `group_lights.py [-- --frame N] [--exr EXR] [--groups FILE] [--set SPEC] [--sheet-only] [--no-open]` (optional, recommended).
+   It writes `DIR/<blend name>_lights.png`: all lights together, each numbered where it shines most, and every light on its own.
+   It suggests groups from the names (`wall_L1..4` -> `Wall L`; with more than 8 names, left and right are merged into one
+   group that runs in a circle) and asks for the groups, one per line: `Walls: 1-4 8-5` (numbers from the image, ranges forward
+   or backward, or light group names). The order is the chase order. Enter keeps the suggestion. It then writes the groups file
+   (default as in step 3) and `DIR/<blend name>_groups.png`, which shows each group's chase path. `--set "Walls: 1-4 8-5; Ceiling: 9 10"`
+   writes without asking; `--sheet-only` only makes the image and prints the suggestion. If the groups file exists, it is the suggestion.
 3. `verify_passes.py [-- --frame N] [--groups FILE]`. `N` defaults to the scene's current frame (what F12 renders). The script prints `VERIFY {...}` and one `PASS <name> {mean, max, pct_over_1}` line per pass (`pct_over_1` is the share of pixels above 1.0; the pack keeps them). Then it writes `DIR/scene.json`. It writes no `scene.json` and stops in these cases:
    - the EXR is not Linear Rec.709;
    - the groups file leaves out a light group, lists one twice or names an unknown one;
