@@ -7,7 +7,7 @@
 6|All Color Blue|4|1|0|1||v
 7|All Color Mix|10|0|0|100||v
 8|Scene Fade|10|1|0|10||v
-9|Spare 2|10|0|0|1||h
+9|Loop|0|1|0|1||v
 10|G1 Dimmer|10|100|0|100||v
 11|G1 Color|200|0|0|1||v
 12|G1 Color Sat|201|0|0|1||v
@@ -113,3 +113,4 @@
 112|Exposure|10|0|-4|4|Output|v
 113|Tonemap|11|0|0|1|Output|v
 114|Dither|0|1|0|1|Output|v
+115|Loop Sync|11|0|0|1|Output|v

@@ -19,6 +19,27 @@
 //        dvoprehodno mesanje (720p paket v 4K kompoziciji): razlika do enoprehodnega, prag, stanje hosta
 //        (blend, scissor, maska; brez z nohoststate), viewport z zamikom, Scene Fade (lpackB = ista vsebina
 //        na drugi poti), deljenje med instancami, sprostitev
+//   lpm_harness lanim <lanim> <lpack> <tmpdir>
+//        bralnik .lanim (LanimFile): dobra datoteka sprejeta in vezana na paket, pokvarjene zavrnjene
+//        (odrezana, verzija, hash telesa, hash paketa, indeks, NAL, vnos zunaj atlasa, brez end, tuja datoteka)
+//   lpm_harness loopplayer <lanim> <lpack> <ref.yuv|-> [animFrames outFps fault]
+//        predvajalnik brez izrisa (P2): kadenca (animFrames slicic loopa pri izhodu outFps, prosti tek), kode v GL
+//        proti ffmpeg (ref.yuv iz lanim_tool.py decode), pomnilnik procesa in dekoderja, zivljenjski cikel,
+//        vbrizgana napaka fault (1 seja, 2 dekodiranje, 3 pocasen dekoder, 4 pokvarjeni podatki, 5 hash paketa);
+//        LPM_FOOTPRINT=1: na koncu izpise footprint procesa po kategorijah (stderr)
+//   lpm_harness hashlooks <bundle> <lpack> <W> <H> [loop -1|0|1] [animOff group,...]
+//        bit-identiteta: scenariji (osnova, master, barve, FX, barvni FX, flash, tonemap, blackout) in SHA-256
+//        izhodnih slicic (brez zapisa na disk); loop: parameter Loop (-1 = ne nastavi, za stare bundle),
+//        animOff: skupine (1..8) z dimmerjem 0 v vseh scenarijih; izpise tudi zive predvajalnike, niti in seje
+//   lpm_harness animframes <bundle> <lpack> <outdir> <frame,...> [W H]
+//        animiran loop (Loop vklopljen, vse luci bele, brez ditherja): izbrane slicice loopa (testni kljuc) kot
+//        surovi RGBA16F (vrstice od spodaj) v outdir/frame_K.f16, za primerjavo s formulo orodja
+//   lpm_harness animpaced <bundle> <lpack> <W> <H> <fps> <seconds>
+//        mirne luci, izris v taktu gostitelja (fps), cas frame-a z glFinish (povprecje, p95): strosek animiranega
+//        loopa v realnem casu (pri 60 fps vsak drugi frame kopija predpomnilnika)
+//   lpm_harness animbeat <bundle> <lpack> <sync 1..6> <bpm> <seconds>
+//        Loop Sync na takt (P5): izhod 60 fps v realnem casu, simuliran takt gostitelja; zahtevana slicica sledi
+//        udarcem (hitrost loopa), prikazana = zahtevana, skok faze takta (+0,37 s) pride na pravo slicico
 //   lpm_harness loadbench <bundle> <lpackA> <lpackB> [W H dynamic fps]
 //        nalaganje in menjava scene pri danem fps (privzeto 60, kot Arena): najdaljsi frame (CPU + GPU, z glFinish)
 //        med prvim nalaganjem scene A, med menjavo na B (do konca pretapljanja) in poraba pomnilnika
@@ -42,9 +63,16 @@
 #include "BeatClock.h"
 #include <climits>
 #include <copyfile.h>
+#include <functional>
+#include <memory>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include "Effects.h"
+#include "LanimFile.h"
+#include "LoopPlayer.h"
+#include "LpackFile.h"
 #include "ffgl/FFGL.h"
 
 using Clock = std::chrono::steady_clock;
@@ -73,7 +101,7 @@ static const char* const kFallbackMarkers[] = { "Planet6 LightPassMixer shader e
 												"Planet6 LightPassMixer: cannot load ", "Planet6 LightPassMixer: scene has more than 8 groups",
 												" are in no usable group and stay dark", " has no light groups, nothing can be lit",
 												"Planet6 LightPassMixer: clock: ", " made no progress for 10 s",
-												"Planet6 LightPassMixer: two-pass buffer allocation failed" };
+												"Planet6 LightPassMixer: two-pass buffer allocation failed", " disabled, drawing the static scene: " };
 static bool IsFallbackLog( const std::string& l )
 {
 	for( const char* m : kFallbackMarkers )
@@ -202,6 +230,8 @@ struct Plugin
 {
 	FFInstanceID inst = nullptr;
 	std::vector< std::string > names;
+
+	bool Has( const std::string& n ) const { return std::find( names.begin(), names.end(), n ) != names.end(); }
 
 	int Find( const std::string& n ) const
 	{
@@ -883,6 +913,19 @@ static int Render( const char* bundle, const char* lpack, const char* out, int w
 }
 
 // ---------------------------------------------------------------- bench (hitrost, pomnilnik)
+static void LoopHooks();
+static std::string LoopStatusJson();
+// stevilo izrisov, ki so sli dvoprehodno (LpmTestTwoPassCounters), -1 = bundle tega nima
+static long long TwoPassDraws()
+{
+	auto f = (void ( * )( long long*, long long* ))dlsym( g_bundle, "LpmTestTwoPassCounters" );
+	long long d = -1, m = 0;
+	if( f )
+		f( &d, &m );
+	return d;
+}
+static bool LoopStatus( int& frame, int& players, int& threads, int& sessions );
+
 static int Bench( const char* bundle, const char* lpack, int w, int h, int frames, int instances, int reloads, int scenario )
 {
 	double fpStart = FootprintMB();
@@ -923,6 +966,28 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 	}
 	glFinish();
 	double fpLoaded = FootprintMB();
+	// Animiran loop (scena z .lanim, Loop vklopljen): pocakamo, da tece, da meritev meri animiran izris
+	LoopHooks();
+	int loopStartFrame      = -1;
+	double fpLoop           = fpLoaded;
+	std::string loopRunning = "null";
+	{
+		int f = -1, players = 0, th = 0, se = 0;
+		if( LoopStatus( f, players, th, se ) && players > 0 )
+		{
+			for( int i = 0; i < 400 && f < 0; ++i )
+			{
+				for( auto& pl : pls )
+					Frame( pl, t, 128.0f );
+				glFinish();
+				usleep( 5000 );
+				LoopStatus( f, players, th, se );
+			}
+			loopStartFrame = f;
+			fpLoop         = FootprintMB();
+			loopRunning    = LoopStatusJson();
+		}
+	}
 
 	// Ponovno nalaganje iste scene (menjava scene v zivo): pomnilnik ne sme rasti
 	double reloadMaxMs = 0;
@@ -1088,12 +1153,14 @@ static int Bench( const char* bundle, const char* lpack, int w, int h, int frame
 			"\"first_frame_ms\": %.1f, \"reloads\": %d, \"reload_frame_max_ms\": %.2f, \"scenario\": %d, "
 			"\"footprint_start_mb\": %.1f, \"footprint_init_mb\": %.1f, \"footprint_warm_mb\": %.1f, \"footprint_loaded_mb\": %.1f, \"footprint_reloaded_mb\": %.1f, "
 			"\"footprint_end_mb\": %.1f, \"footprint_freed_mb\": %.1f, \"resident_mb\": %.1f, "
-			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u}\n",
+			"\"verify_frames\": %d, \"verify_changed\": %d, \"out_mean_min\": %.4f, \"process_fails\": %d, \"fallback_logs\": %d, \"fallback_first\": %s, \"glerror\": %u, "
+			"\"loop_start_frame\": %d, \"footprint_loop_mb\": %.1f, \"loop_running\": %s, \"loop_end\": %s, \"twopass_draws\": %lld}\n",
 			w, h, frames, instances, Mean( gpuMs ), Pct( gpuMs, 0.95 ), Pct( gpuMs, 1.0 ), framePluginMs, frameFloorMs,
 			framePluginMs / frameFloorMs, Pct( threadMs, 0.5 ), Pct( threadMs, 0.95 ), Mean( cpuMs ), Pct( cpuMs, 0.95 ),
 			Pct( cpuMs, 1.0 ), frames * instances / ( wallMs / 1000.0 ), loadFrames, loadTotalMs, loadMaxMs, g_loadFootprintPeak, firstFrameMs, reloads, reloadMaxMs,
 			scenario, fpStart, fpInit, fpWarm, fpLoaded, fpReloaded,
-			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError() );
+			fpEnd, fpFreed, ResidentMB(), kVerify * instances, verifyChanged, outMeanMin, g_processFails, FallbackLogs(), FallbackFirstJson().c_str(), glGetError(),
+			loopStartFrame, fpLoop, loopRunning.c_str(), LoopStatusJson().c_str(), TwoPassDraws() );
 	return 0;
 }
 
@@ -1294,10 +1361,10 @@ static int CheckUi( Plugin& pl, Target& t )
 	name( "G3 FX B", "Back Windows" );
 	name( "G4 Col FX", "Ceiling Battens" );
 	name( "G5 Flash", "Ambient" );
-	for( const char* n : { "G5 Dimmer", "G5 Color", "G5 FX A", "G5 Flash", "Color A", "Color B Blue", "All Color", "All Color Mix", "Scene Fade" } )
+	for( const char* n : { "G5 Dimmer", "G5 Color", "G5 FX A", "G5 Flash", "Color A", "Color B Blue", "All Color", "All Color Mix", "Scene Fade", "Loop" } )
 		expect( Visible( pl, n ), std::string( n ) + " should be visible" );
-	for( const char* n : { "G6 Dimmer", "G6 Color", "G6 Color Sat", "G6 FX A", "G8 FX B", "G6 Col FX", "G8 Flash", "Spare 2",
-						   "FX A Spare 1", "Col Spare 2", "Flash Spare 1" } )
+	for( const char* n : { "G6 Dimmer", "G6 Color", "G6 Color Sat", "G6 FX A", "G8 FX B", "G6 Col FX", "G8 Flash", "FX A Spare 1",
+						   "Col Spare 2", "Flash Spare 1" } )
 		expect( !Visible( pl, n ), std::string( n ) + " should be hidden" );
 	text( "Master", "100%" );
 	text( "G1 Dimmer", "100%" );
@@ -2017,12 +2084,1061 @@ static int TwoPass( const char* bundle, const char* lpack, const char* lpackB, b
 	return 0;
 }
 
+// ------------------------------------------------------------------ bralnik .lanim (P1)
+static std::string ReadAll( const std::string& p )
+{
+	FILE* f = fopen( p.c_str(), "rb" );
+	if( !f )
+		return std::string();
+	std::string s;
+	char buf[ 1 << 16 ];
+	size_t n;
+	while( ( n = fread( buf, 1, sizeof( buf ), f ) ) > 0 )
+		s.append( buf, n );
+	fclose( f );
+	return s;
+}
+
+static bool WriteAll( const std::string& p, const std::string& s )
+{
+	FILE* f = fopen( p.c_str(), "wb" );
+	if( !f )
+		return false;
+	const bool ok = fwrite( s.data(), 1, s.size(), f ) == s.size();
+	return fclose( f ) == 0 && ok;
+}
+
+static long HeaderInt( const std::string& s, const std::string& key )
+{
+	const size_t p = s.find( "\n" + key + " " );
+	return p == std::string::npos ? -1 : atol( s.c_str() + p + key.size() + 2 );
+}
+
+// Popravi body_sha256 v glavi (enaka dolzina), da test pride do globlje preverbe (indeks, NAL)
+static void FixBodySha( std::string& s )
+{
+	const long hb  = HeaderInt( s, "header_bytes" );
+	const size_t p = s.find( "\nbody_sha256 " );
+	if( hb <= 0 || p == std::string::npos )
+		return;
+	const std::string h = lpm::LanimFile::Sha256Hex( (const uint8_t*)s.data() + hb, s.size() - (size_t)hb );
+	s.replace( p + 13, 64, h );
+}
+
+// Popravi header_sha256 (po spremembi glave), da test pride do preverbe, ki jo zeli zadeti
+static void FixHeaderSha( std::string& s )
+{
+	const size_t e = s.find( "\nend\n" );
+	const size_t k = s.find( "\nheader_sha256 " );
+	if( e == std::string::npos || k == std::string::npos || k > e )
+		return;
+	std::string head = s.substr( 0, e + 5 );
+	head.replace( k + 15, 64, std::string( 64, '0' ) );
+	s.replace( k + 15, 64, lpm::LanimFile::Sha256Hex( (const uint8_t*)head.data(), head.size() ) );
+}
+
+static int LanimTest( const char* lanim, const char* lpack, const char* tmpdir )
+{
+	int fails = 0, checks = 0;
+	std::string out;
+	auto expect = [&]( const char* name, bool ok, const std::string& err ) {
+		++checks;
+		if( !ok )
+		{
+			++fails;
+			fprintf( stderr, "FAIL %s: %s\n", name, err.c_str() );
+		}
+		out += std::string( out.empty() ? "" : "," ) + "\"" + name + "\":" + ( ok ? "true" : "false" );
+	};
+	lpm::LpackFile pk;
+	std::string err;
+	if( !pk.Open( lpack, 64, err ) )
+	{
+		fprintf( stderr, "cannot open lpack: %s\n", err.c_str() );
+		return 2;
+	}
+	const lpm::LpackInfo lp = pk.Info();
+	pk.Close();
+	// 1. dobra datoteka
+	lpm::LanimFile f;
+	err.clear();
+	bool ok = f.Open( lanim, err ) && f.CheckLpack( lp, err ) && f.VerifyLpackData( lpack, lp, nullptr, err );
+	expect( "good_accepted", ok, err );
+	if( ok )
+	{
+		size_t n = 0;
+		const uint8_t* p = f.Param( 1, n );
+		expect( "good_sps", p && n > 2 && ( ( p[ 0 ] >> 1 ) & 0x3F ) == 33, "sps" );
+		f.Frame( f.Info().frames - 1, n );
+		expect( "good_last_frame", n > 0, "frame" );
+	}
+	const std::string good = ReadAll( lanim );
+	auto reject = [&]( const char* name, std::string data, bool fixSha, int stage ) {
+		// stage 0: Open mora zavrniti; 1: Open sprejme, VerifyLpackData zavrne. fixSha: kontrolni vsoti
+		// telesa in glave se popravita, da napako najde globlja preverba
+		if( fixSha )
+		{
+			FixBodySha( data );
+			FixHeaderSha( data );
+		}
+		const std::string path = std::string( tmpdir ) + "/bad_" + name + ".lanim";
+		WriteAll( path, data );
+		lpm::LanimFile g;
+		std::string e;
+		const bool opened = g.Open( path, e );
+		bool rejected = !opened;
+		if( stage == 1 )
+			rejected = opened && g.CheckLpack( lp, e ) && !g.VerifyLpackData( lpack, lp, nullptr, e );
+		expect( name, rejected, rejected ? e : "accepted" );
+		if( rejected )
+			out += std::string( ",\"" ) + name + "_reason\":\"" + e + "\"";
+		unlink( path.c_str() );
+	};
+	reject( "truncated", good.substr( 0, good.size() - 100 ), false, 0 );
+	{
+		std::string s = good;
+		s.replace( s.find( "\nversion 1\n" ), 11, "\nversion 2\n" );
+		reject( "version", s, true, 0 );
+	}
+	{
+		std::string s = good;
+		s[ s.size() - 1 ] ^= 0x40;
+		reject( "body_damaged", s, false, 0 );
+	}
+	{
+		std::string s  = good;
+		const size_t p = s.find( "\nlpack_sha256 " ) + 14;
+		s[ p ]         = s[ p ] == 'a' ? 'b' : 'a';
+		reject( "lpack_hash", s, true, 1 );
+	}
+	{
+		std::string s  = good;
+		const size_t p = s.find( "\nentry core " ) + 12;
+		s[ p ]         = s[ p ] == '2' ? '4' : '2';// izvor prvega vnosa (stevka se spremeni, dolzina ne)
+		reject( "header_damaged", s, false, 0 );
+	}
+	{
+		std::string s = good;
+		const long io = HeaderInt( s, "index_offset" );
+		s[ (size_t)io + 11 ] = (char)0x7f;// velikost slicice nad 2 GB (zunaj datoteke)
+		reject( "frame_index", s, true, 0 );
+	}
+	{
+		std::string s  = good;
+		const long io  = HeaderInt( s, "index_offset" );
+		const long off = (long)( (uint8_t)s[ io ] | ( (uint8_t)s[ io + 1 ] << 8 ) | ( (uint8_t)s[ io + 2 ] << 16 ) | ( (uint8_t)s[ io + 3 ] << 24 ) );
+		s[ (size_t)off ] = (char)0x7f;// dolzina prve NAL enote prevelika
+		reject( "nal_length", s, true, 0 );
+	}
+	{
+		std::string s  = good;
+		const size_t p = s.find( "\natlas " );
+		const size_t e = s.find( '\n', p + 1 );
+		s.replace( p, e - p, "\natlas 16 16" + std::string( e - p - 12, ' ' ) );// enaka dolzina glave
+		reject( "entry_outside_atlas", s, true, 0 );
+	}
+	{
+		std::string s = good;
+		s.replace( s.find( "\nend\n" ), 5, "\nenx\n" );
+		reject( "no_end", s, false, 0 );
+	}
+	reject( "foreign_file", ReadAll( lpack ).substr( 0, 1 << 20 ), false, 0 );
+	reject( "empty", std::string(), false, 0 );
+	{
+		lpm::LpackInfo other = lp;
+		other.width += 2;
+		std::string e;
+		expect( "other_lpack_size", f.IsOpen() && !f.CheckLpack( other, e ), e );
+		other       = lp;
+		other.layers[ 0 ] = "renamed";
+		e.clear();
+		bool anyEntry = false;
+		for( const lpm::LanimEntry& E : f.Info().entries )
+			anyEntry = anyEntry || E.layer == lp.layers[ 0 ];
+		expect( "other_lpack_names", !anyEntry || !f.CheckLpack( other, e ), e );
+	}
+	printf( "{\"mode\":\"lanim\",\"checks\":%d,\"failed\":%d,\"entries\":%d,\"frames\":%d,\"atlas\":[%d,%d],\"chroma\":%d,%s}\n", checks, fails,
+			(int)f.Info().entries.size(), f.Info().frames, f.Info().atlasW, f.Info().atlasH, f.Info().chroma, out.c_str() );
+	return fails ? 1 : 0;
+}
+
+// ------------------------------------------------------------------ predvajalnik (P2)
+// phys_footprint procesa dekoderja VideoToolbox (VTDecoderXPCService), ki ni bil na seznamu `before`
+static std::vector< int > DecoderPids()
+{
+	std::vector< int > v;
+	FILE* f = popen( "pgrep -x VTDecoderXPCService", "r" );
+	if( !f )
+		return v;
+	int pid;
+	while( fscanf( f, "%d", &pid ) == 1 )
+		v.push_back( pid );
+	pclose( f );
+	return v;
+}
+
+static double DecoderFootprintMB( const std::vector< int >& before )
+{
+	double best = -1;
+	for( int pid : DecoderPids() )
+	{
+		if( std::find( before.begin(), before.end(), pid ) != before.end() )
+			continue;
+		char cmd[ 64 ];
+		snprintf( cmd, sizeof( cmd ), "footprint %d 2>/dev/null", pid );
+		FILE* f = popen( cmd, "r" );
+		if( !f )
+			continue;
+		char line[ 512 ];
+		while( fgets( line, sizeof( line ), f ) )
+		{
+			const char* k = strstr( line, "phys_footprint:" );
+			if( !k || strstr( line, "peak" ) )
+				continue;
+			double v = 0;
+			char unit[ 8 ] = { 0 };
+			if( sscanf( k + 15, "%lf %7s", &v, unit ) == 2 )
+				best = std::max( best, !strcmp( unit, "KB" ) ? v / 1024 : !strcmp( unit, "GB" ) ? v * 1024 : v );
+		}
+		pclose( f );
+	}
+	return best;
+}
+
+static GLuint LoopProgram( bool exact )
+{
+	static const char* vs = "#version 410 core\nvoid main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+	// exact: texelFetch v velikosti atlasa (preverba kod); sicer bilinearno vzorcenje v cilj 1080 x 1920 (kot v Areni)
+	const char* fs = exact ? "#version 410 core\nuniform sampler2DRect tY; uniform sampler2DRect tC; uniform float cs; uniform ivec2 off; out vec4 o;\n"
+							 "void main(){ ivec2 i = ivec2(gl_FragCoord.xy) + off; o = vec4(texelFetch(tY, i).r, texelFetch(tC, ivec2(vec2(i) * cs)).rg, 1.0); }\n"
+						   : "#version 410 core\nuniform sampler2DRect tY; uniform sampler2DRect tC; uniform vec2 sz; uniform float cs; out vec4 o;\n"
+							 "void main(){ vec2 q = gl_FragCoord.xy / vec2(1080.0, 1920.0) * sz; o = vec4(texture(tY, q).r, texture(tC, q * cs).rg, 1.0); }\n";
+	GLuint prog = glCreateProgram();
+	const char* src[ 2 ] = { vs, fs };
+	GLenum types[ 2 ]    = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+	for( int i = 0; i < 2; ++i )
+	{
+		GLuint sh = glCreateShader( types[ i ] );
+		glShaderSource( sh, 1, &src[ i ], nullptr );
+		glCompileShader( sh );
+		glAttachShader( prog, sh );
+		glDeleteShader( sh );
+	}
+	glLinkProgram( prog );
+	glUseProgram( prog );
+	glUniform1i( glGetUniformLocation( prog, "tY" ), 0 );
+	glUniform1i( glGetUniformLocation( prog, "tC" ), 1 );
+	glUseProgram( 0 );
+	return prog;
+}
+
+struct Fbo
+{
+	GLuint fbo = 0, tex = 0;
+	int w = 0, h = 0;
+	void Make( int W, int H, GLenum fmt )
+	{
+		w = W;
+		h = H;
+		glGenTextures( 1, &tex );
+		glBindTexture( GL_TEXTURE_2D, tex );
+		glTexImage2D( GL_TEXTURE_2D, 0, fmt, W, H, 0, GL_RGBA, fmt == GL_RGBA32F ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr );
+		glGenFramebuffers( 1, &fbo );
+		glBindFramebuffer( GL_FRAMEBUFFER, fbo );
+		glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0 );
+		glBindTexture( GL_TEXTURE_2D, 0 );
+	}
+	void Free()
+	{
+		glDeleteFramebuffers( 1, &fbo );
+		glDeleteTextures( 1, &tex );
+	}
+};
+
+static void DrawLoop( GLuint prog, GLuint vao, const Fbo& t, GLuint tY, GLuint tC, float sw, float sh, float cs )
+{
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glViewport( 0, 0, t.w, t.h );
+	glUseProgram( prog );
+	GLint l = glGetUniformLocation( prog, "sz" );
+	if( l >= 0 )
+		glUniform2f( l, sw, sh );
+	glUniform1f( glGetUniformLocation( prog, "cs" ), cs );
+	glActiveTexture( GL_TEXTURE1 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, tC );
+	glActiveTexture( GL_TEXTURE0 );
+	glBindTexture( GL_TEXTURE_RECTANGLE, tY );
+	glBindVertexArray( vao );
+	glDrawArrays( GL_TRIANGLES, 0, 3 );
+	glBindVertexArray( 0 );
+	glUseProgram( 0 );
+}
+
+static bool WaitStarted( lpm::LoopPlayer& p, double& ms )
+{
+	const auto t0 = Clock::now();
+	while( p.GetState() == lpm::LoopPlayer::STARTING && std::chrono::duration< double >( Clock::now() - t0 ).count() < 10.0 )
+		usleep( 1000 );
+	ms = std::chrono::duration< double, std::milli >( Clock::now() - t0 ).count();
+	return p.GetState() == lpm::LoopPlayer::RUNNING;
+}
+
+static std::string JsonEsc( const std::string& in )
+{
+	std::string o;
+	for( char c : in )
+	{
+		if( c == '"' || c == '\\' )
+			o += '\\';
+		if( (unsigned char)c >= 32 )
+			o += c;
+	}
+	return o;
+}
+
+static int LoopTest( const char* lanim, const char* lpack, const char* ref, int animFrames, int outFps, int fault )
+{
+	if( !CreateContext() )
+		return 2;
+	lpm::LpackFile pk;
+	std::string err;
+	if( !pk.Open( lpack, 64, err ) )
+	{
+		fprintf( stderr, "lpack: %s\n", err.c_str() );
+		return 2;
+	}
+	const lpm::LpackInfo lp = pk.Info();
+	pk.Close();
+	GLuint vao = 0;
+	glGenVertexArrays( 1, &vao );
+	GLuint progE = LoopProgram( true ), progB = LoopProgram( false );
+	Fbo exact, out;
+	out.Make( 1080, 1920, GL_RGBA8 );
+	glFinish();
+	const std::vector< int > decBefore = DecoderPids();
+	const double fp0 = FootprintMB();// po kontekstu in izhodnem cilju: razlika je predvajalnik
+	lpm::LoopPlayer::SetTestFault( fault );
+	std::unique_ptr< lpm::LoopPlayer > p( new lpm::LoopPlayer() );
+	p->Start( lanim, lpack, lp );
+	double startMs = 0;
+	bool running   = WaitStarted( *p, startMs );
+	if( running && fault == 1 )
+	{
+		// seja nastane ob prvi zahtevi: napaka seje se pokaze tam
+		GLuint ty = 0, tc = 0;
+		int shown = -1;
+		for( int k = 0; k < 1000 && p->GetState() == lpm::LoopPlayer::RUNNING; ++k )
+		{
+			p->Acquire( 0, 0, ty, tc, shown );
+			usleep( 1000 );
+		}
+		running = p->GetState() == lpm::LoopPlayer::RUNNING;
+	}
+	std::string res = "{\"mode\":\"loopplayer\",\"fault\":" + std::to_string( fault ) + ",\"start_ms\":" + std::to_string( startMs );
+	if( !running )
+	{
+		res += ",\"state\":\"failed\",\"error\":\"" + JsonEsc( p->Error() ) + "\"";
+		GLuint ty = 0, tc = 0;
+		int shown = -1;
+		const bool acq = p->Acquire( 0, 0, ty, tc, shown );
+		p->Stop();
+		p.reset();
+		res += std::string( ",\"acquire_after_fail\":" ) + ( acq ? "true" : "false" ) + "}";
+		out.Free();
+		glDeleteProgram( progE );
+		glDeleteProgram( progB );
+		printf( "%s\n", res.c_str() );
+		lpm::LoopPlayer::SetTestFault( 0 );
+		return ( fault == 1 || fault == 5 ) && !acq ? 0 : 1;
+	}
+	const lpm::LanimInfo info = p->Info();
+	const int N = info.frames;
+	const bool sub = info.chroma == 420;
+	const float cs = sub ? 0.5f : 1.0f;
+	const double fpStarted = FootprintMB();
+	const bool checkCodes = fault == 0 && strcmp( ref, "-" );
+	if( checkCodes )
+		exact.Make( info.atlasW, info.atlasH, GL_RGBA32F );
+	// ---- 1. kode v GL proti ffmpeg (slicici 0 in N/2): skok na slicico, zahteva, dokler ni prikazana
+	long badPx = 0, checkedPx = 0;
+	double maxDiff = 0;
+	if( checkCodes )
+	{
+		const size_t W = (size_t)info.atlasW, H = (size_t)info.atlasH, CW = sub ? W / 2 : W, CH = sub ? H / 2 : H;
+		const size_t per = W * H + 2 * CW * CH;
+		FILE* rf = fopen( ref, "rb" );
+		std::vector< uint16_t > rb( per );
+		std::vector< float > px( W * H * 4 );
+		for( int f : { 0, N / 2, N - 1 } )
+		{
+			GLuint ty = 0, tc = 0;
+			int shown = -1;
+			for( int k = 0; k < 2000 && shown != f; ++k )
+			{
+				p->Acquire( f, f, ty, tc, shown );
+				if( shown != f )
+					usleep( 1000 );
+			}
+			if( shown != f || !rf )
+			{
+				badPx = -1;
+				break;
+			}
+			fseek( rf, (long)( per * 2 * (size_t)f ), SEEK_SET );
+			fread( rb.data(), 2, per, rf );
+			DrawLoop( progE, vao, exact, ty, tc, 0, 0, cs );
+			glReadPixels( 0, 0, (GLsizei)W, (GLsizei)H, GL_RGBA, GL_FLOAT, px.data() );
+			for( size_t y = 0; y < H; ++y )
+				for( size_t x = 0; x < W; ++x )
+				{
+					const float* g      = px.data() + ( y * W + x ) * 4;
+					const size_t cy = sub ? y / 2 : y, cx = sub ? x / 2 : x;
+					const double vy = rb[ y * W + x ], vu = rb[ W * H + cy * CW + cx ], vv = rb[ W * H + CW * CH + cy * CW + cx ];
+					const double d = std::max( fabs( g[ 0 ] * 65535.0 / 64.0 - vy ), std::max( fabs( g[ 1 ] * 65535.0 / 64.0 - vu ), fabs( g[ 2 ] * 65535.0 / 64.0 - vv ) ) );
+					maxDiff = std::max( maxDiff, d );
+					badPx += d > 0.01;
+					++checkedPx;
+				}
+		}
+		if( rf )
+			fclose( rf );
+		GLuint ty0 = 0, tc0 = 0;
+		int sh0 = -1;
+		p->Acquire( 0, 0, ty0, tc0, sh0 );// vrnemo zahtevo na zacetek loopa
+	}
+	// ogrevanje: do prve dekodirane slicice 0 (plugin do takrat risi staticno), da kadenca meri stalno stanje
+	// (pri vbrizganih napakah ne: tam se meri zacetek)
+	bool warmupOk   = fault != 0;
+	double warmupMs = 0.0;
+	if( fault == 0 )
+	{
+		const auto w0 = Clock::now();
+		GLuint ty0 = 0, tc0 = 0;
+		int sh0 = -1;
+		// v taktu gostitelja (kot plugin): zamenjan slot se sprosti po enem izhodnem frame-u
+		for( int k = 0; k < 2000 && sh0 != 0; ++k )
+			if( !p->Acquire( 0, 0, ty0, tc0, sh0 ) || sh0 != 0 )
+				usleep( 1000 );
+		usleep( (useconds_t)( 1000000 / std::max( outFps, 1 ) ) );
+		p->Acquire( 0, 0, ty0, tc0, sh0 );
+		warmupOk = sh0 == 0;
+		warmupMs = std::chrono::duration< double, std::milli >( Clock::now() - w0 ).count();
+	}
+	// ---- 2. kadenca: animFrames slicic loopa v realnem casu, izhod outFps, prosti tek (indeks = cas * fps).
+	// Celovitost (z ref): vsak izhodni frame se pas atlasa (16 vrstic iz sredine, texelFetch) zapise v
+	// majhen cilj in asinhrono prebere (PBO, 4 v obdelavi): ce bi dekoder prepisal povrsino, ki jo GPU se bere,
+	// bi pas vseboval drugo slicico kot prikazano.
+	const int outFrames = (int)( (long)animFrames * outFps / info.fps );
+	double acqMax = 0, acqSum = 0, fp60 = 0, dec60 = -1;
+	long shownWrong = 0, noFrame = 0, firstWrong = -1, integrityBad = 0, integrityChecked = 0;
+	const int stripY = info.atlasH / 2, stripH = 16, AW = info.atlasW;
+	Fbo strip;
+	GLuint pbo[ 4 ]  = { 0, 0, 0, 0 };
+	int pboFrame[ 4 ] = { -1, -1, -1, -1 };
+	// referenca: samo vrstice pasu iz datoteke (po slicicah, ne cel video v RAM)
+	FILE* rfa = checkCodes ? fopen( ref, "rb" ) : nullptr;
+	const size_t CWs = sub ? (size_t)AW / 2 : (size_t)AW, CHs = sub ? (size_t)info.atlasH / 2 : (size_t)info.atlasH;
+	const size_t perF = (size_t)AW * info.atlasH + 2 * CWs * CHs;
+	const int cy0 = sub ? stripY / 2 : stripY, cRows = sub ? stripH / 2 : stripH;
+	std::vector< uint16_t > refY( (size_t)AW * stripH ), refU( CWs * (size_t)cRows ), refV( CWs * (size_t)cRows );
+	auto readStrip = [&]( int f ) -> bool {
+		const long base = (long)( perF * 2 * (size_t)f );
+		return fseek( rfa, base + (long)( (size_t)stripY * AW * 2 ), SEEK_SET ) == 0 && fread( refY.data(), 2, refY.size(), rfa ) == refY.size() &&
+			   fseek( rfa, base + (long)( ( (size_t)AW * info.atlasH + (size_t)cy0 * CWs ) * 2 ), SEEK_SET ) == 0 &&
+			   fread( refU.data(), 2, refU.size(), rfa ) == refU.size() &&
+			   fseek( rfa, base + (long)( ( (size_t)AW * info.atlasH + CWs * CHs + (size_t)cy0 * CWs ) * 2 ), SEEK_SET ) == 0 &&
+			   fread( refV.data(), 2, refV.size(), rfa ) == refV.size();
+	};
+	if( rfa )
+	{
+		strip.Make( AW, stripH, GL_RGBA32F );
+		glGenBuffers( 4, pbo );
+		for( GLuint b : pbo )
+		{
+			glBindBuffer( GL_PIXEL_PACK_BUFFER, b );
+			glBufferData( GL_PIXEL_PACK_BUFFER, (GLsizeiptr)AW * stripH * 16, nullptr, GL_STREAM_READ );
+		}
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+	}
+	GLuint progS = rfa ? LoopProgram( true ) : 0;
+	(void)perF;
+	auto checkPbo = [&]( int k ) {
+		if( pboFrame[ k ] < 0 || !rfa )
+			return;
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, pbo[ k ] );
+		const float* g = (const float*)glMapBuffer( GL_PIXEL_PACK_BUFFER, GL_READ_ONLY );
+		if( g )
+		{
+			bool bad = !readStrip( pboFrame[ k ] );
+			for( int y = 0; y < stripH && !bad; ++y )
+				for( int x = 0; x < AW && !bad; ++x )
+				{
+					const size_t cy = sub ? (size_t)y / 2 : (size_t)y, cx = sub ? (size_t)x / 2 : (size_t)x;
+					const float* q  = g + ( (size_t)y * AW + x ) * 4;
+					bad = fabs( q[ 0 ] * 65535.0 / 64.0 - refY[ (size_t)y * AW + x ] ) > 0.01 || fabs( q[ 1 ] * 65535.0 / 64.0 - refU[ cy * CWs + cx ] ) > 0.01 ||
+						  fabs( q[ 2 ] * 65535.0 / 64.0 - refV[ cy * CWs + cx ] ) > 0.01;
+				}
+			integrityBad += bad;
+			++integrityChecked;
+			glUnmapBuffer( GL_PIXEL_PACK_BUFFER );
+		}
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		pboFrame[ k ] = -1;
+	};
+	const lpm::LoopPlayer::Stats s0 = p->GetStats();
+	struct rusage ru0;
+	getrusage( RUSAGE_SELF, &ru0 );
+	const auto t0 = Clock::now();
+	for( int i = 0; i < outFrames; ++i )
+	{
+		const auto due = t0 + std::chrono::microseconds( (long long)i * 1000000 / outFps );
+		while( Clock::now() < due )
+			usleep( 200 );
+		const int f  = (int)( (long long)i * info.fps / outFps % N );
+		const int nx = (int)( (long long)( i + 1 ) * info.fps / outFps % N );// naslednji izhodni frame (kot plugin iz ure)
+		GLuint ty = 0, tc = 0;
+		int shown = -1;
+		const auto a = Clock::now();
+		const bool ok = p->Acquire( f, nx, ty, tc, shown );
+		const double ms = std::chrono::duration< double, std::milli >( Clock::now() - a ).count();
+		acqMax = std::max( acqMax, ms );
+		acqSum += ms;
+		if( !ok )
+		{
+			++noFrame;
+			continue;
+		}
+		if( shown != f && firstWrong < 0 )
+			firstWrong = i;
+		shownWrong += shown != f;
+		DrawLoop( progB, vao, out, ty, tc, (float)info.atlasW, (float)info.atlasH, cs );
+		if( progS )
+		{
+			// pas atlasa (vrstice stripY..stripY+15) v majhen cilj
+			const int k = i % 4;
+			checkPbo( k );
+			glBindFramebuffer( GL_FRAMEBUFFER, strip.fbo );
+			glViewport( 0, 0, AW, stripH );
+			glUseProgram( progS );
+			glUniform1f( glGetUniformLocation( progS, "cs" ), cs );
+			glUniform2i( glGetUniformLocation( progS, "off" ), 0, stripY );
+			glActiveTexture( GL_TEXTURE1 );
+			glBindTexture( GL_TEXTURE_RECTANGLE, tc );
+			glActiveTexture( GL_TEXTURE0 );
+			glBindTexture( GL_TEXTURE_RECTANGLE, ty );
+			glBindVertexArray( vao );
+			glDrawArrays( GL_TRIANGLES, 0, 3 );
+			glBindVertexArray( 0 );
+			glBindBuffer( GL_PIXEL_PACK_BUFFER, pbo[ k ] );
+			glReadPixels( 0, 0, AW, stripH, GL_RGBA, GL_FLOAT, nullptr );
+			glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+			pboFrame[ k ] = shown;
+		}
+		glFlush();
+	}
+	glFinish();
+	// pomnilnik po zanki (seja se tece): popen footprint traja ~0,1 s in bi v zanki sam povzrocil zamudo
+	fp60  = FootprintMB();
+	dec60 = DecoderFootprintMB( decBefore );
+	for( int k = 0; k < 4; ++k )
+		checkPbo( k );
+	if( progS )
+	{
+		glDeleteBuffers( 4, pbo );
+		strip.Free();
+		glDeleteProgram( progS );
+	}
+	if( rfa )
+		fclose( rfa );
+	const double wall = std::chrono::duration< double >( Clock::now() - t0 ).count();
+	struct rusage ru1;
+	getrusage( RUSAGE_SELF, &ru1 );
+	const double cpu = ( ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec + ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec ) +
+					   ( ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec + ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec ) / 1e6;
+	// klip ne risi vec (brez klicev Acquire): nit po kIdleSessionSec sama zapre sejo dekoderja
+	int sessionsIdle = -1;
+	if( fault == 0 )
+	{
+		usleep( (useconds_t)( ( lpm::LoopPlayer::kIdleSessionSec + 0.7 ) * 1e6 ) );
+		sessionsIdle = lpm::LoopPlayer::SessionCount();
+	}
+	const lpm::LoopPlayer::Stats st = p->GetStats();
+	const std::string state = p->GetState() == lpm::LoopPlayer::RUNNING ? "running" : "failed";
+	const std::string perr  = p->GetState() == lpm::LoopPlayer::RUNNING ? "" : JsonEsc( p->Error() );
+	const double fpEnd = FootprintMB();
+	p->Stop();
+	p.reset();
+	const double fpStop = FootprintMB();
+	// ---- 3. zivljenjski cikel: 12 x (start, 30 izrisov, stop); rast od 2. do zadnjega cikla
+	double fpCycle2 = 0, fpCycleEnd = 0;
+	int cyclesDone = 0;
+	if( fault == 0 )
+	{
+		for( int c = 0; c < 12; ++c )
+		{
+			std::unique_ptr< lpm::LoopPlayer > q( new lpm::LoopPlayer() );
+			q->Start( lanim, lpack, lp );
+			double ms;
+			if( !WaitStarted( *q, ms ) )
+				break;
+			for( int i = 0; i < 30; ++i )
+			{
+				GLuint ty = 0, tc = 0;
+				int shown = -1;
+				if( q->Acquire( i % N, ( i + 1 ) % N, ty, tc, shown ) )
+					DrawLoop( progB, vao, out, ty, tc, (float)info.atlasW, (float)info.atlasH, cs );
+				glFlush();
+				usleep( 16000 );
+			}
+			glFinish();
+			q->Stop();
+			q.reset();
+			if( c == 1 )
+				fpCycle2 = FootprintMB();
+			fpCycleEnd = FootprintMB();
+			++cyclesDone;
+		}
+	}
+	if( checkCodes )
+		exact.Free();
+	out.Free();
+	glDeleteProgram( progE );
+	glDeleteProgram( progB );
+	glDeleteVertexArrays( 1, &vao );
+	lpm::LoopPlayer::SetTestFault( 0 );
+	char buf[ 4096 ];
+	snprintf( buf, sizeof( buf ),
+			  ",\"state\":\"%s\",\"error\":\"%s\",\"atlas\":[%d,%d],\"chroma\":%d,\"frames\":%d,\"hash_ms\":%.1f,"
+			  "\"gl_vs_ffmpeg_bad_px\":%ld,\"gl_vs_ffmpeg_checked_px\":%ld,\"gl_vs_ffmpeg_max_diff\":%.4f,"
+			  "\"out_frames\":%d,\"anim_frames\":%d,\"wall_s\":%.2f,\"late\":%ld,\"requests\":%ld,\"shown_wrong\":%ld,\"first_wrong\":%ld,\"no_frame\":%ld,"
+			  "\"integrity_checked\":%ld,\"integrity_bad\":%ld,"
+			  "\"decoded\":%ld,\"decode_errors\":%ld,\"surfaces\":%ld,\"acquire_ms_mean\":%.4f,\"acquire_ms_max\":%.3f,\"cpu_pct_one_core\":%.1f,"
+			  "\"footprint_mb\":{\"before\":%.1f,\"started\":%.1f,\"running\":%.1f,\"end\":%.1f,\"after_stop\":%.1f,\"cycle2\":%.1f,\"cycle12\":%.1f},"
+			  "\"decoder_footprint_mb\":%.1f,\"lifecycle_growth_mb\":%.2f,\"lifecycle_cycles\":%d,\"warmup_ok\":%d,\"warmup_ms\":%.1f,\"sessions_after_idle\":%d}",
+			  state.c_str(), perr.c_str(), info.atlasW, info.atlasH, info.chroma, N, s0.hashMs, badPx, checkedPx, maxDiff, outFrames, animFrames, wall,
+			  st.late - s0.late, st.requests - s0.requests, shownWrong, firstWrong, noFrame, integrityChecked, integrityBad, st.decoded, st.decodeErrors, st.surfaces, acqSum / std::max( outFrames, 1 ),
+			  acqMax, 100.0 * cpu / wall, fp0, fpStarted, fp60, fpEnd, fpStop, fpCycle2, fpCycleEnd, dec60, fpCycleEnd - fpCycle2, cyclesDone,
+			  warmupOk ? 1 : 0, warmupMs, sessionsIdle );
+	res += buf;
+	printf( "%s\n", res.c_str() );
+	if( getenv( "LPM_FOOTPRINT" ) )
+	{
+		char cmd[ 64 ];
+		snprintf( cmd, sizeof( cmd ), "footprint %d 1>&2", (int)getpid() );
+		system( cmd );
+	}
+	return 0;
+}
+
+// ------------------------------------------------------------------ bit-identiteta in animiran izris (P3)
+#include <CommonCrypto/CommonDigest.h>
+
+static void (*g_setLoopFrame)( int )                     = nullptr;
+static void (*g_loopStatus)( int*, int*, int*, int* )    = nullptr;
+
+static void LoopHooks()
+{
+	g_setLoopFrame = (void ( * )( int ))dlsym( g_bundle, "LpmTestSetLoopFrame" );
+	g_loopStatus   = (void ( * )( int*, int*, int*, int* ))dlsym( g_bundle, "LpmTestLoopStatus" );
+}
+
+static bool LoopStatus( int& frame, int& players, int& threads, int& sessions )
+{
+	if( !g_loopStatus )
+		return false;
+	g_loopStatus( &frame, &players, &threads, &sessions );
+	return true;
+}
+
+static std::string LoopStatusJson()
+{
+	int f = -1, live = 0, threads = 0, sessions = 0;
+	if( g_loopStatus )
+		g_loopStatus( &f, &live, &threads, &sessions );
+	char b[ 128 ];
+	snprintf( b, sizeof( b ), "{\"frame\":%d,\"players\":%d,\"threads\":%d,\"sessions\":%d}", f, live, threads, sessions );
+	return b;
+}
+
+static void HashTarget( Target& t, CC_SHA256_CTX& c, std::vector< uint16_t >& buf )
+{
+	buf.resize( (size_t)t.w * t.h * 4 );
+	glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+	glReadPixels( 0, 0, t.w, t.h, GL_RGBA, GL_HALF_FLOAT, buf.data() );
+	glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	CC_SHA256_Update( &c, buf.data(), (CC_LONG)( buf.size() * 2 ) );
+}
+
+static int HashLooks( const char* bundle, const char* lpack, int w, int h, int loopOn, const char* animOff )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	Plugin pl;
+	if( !InitPlugin( pl, w, h ) )
+		return 2;
+	Target t;
+	t.Create( w, h );
+	if( loopOn >= 0 && pl.Has( "Loop" ) )
+		pl.SetF( "Loop", (float)loopOn );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+	{
+		fprintf( stderr, "scene not ready\n" );
+		return 2;
+	}
+	std::vector< int > off;
+	for( const char* p = animOff; p && *p; )
+	{
+		off.push_back( atoi( p ) );
+		p = strchr( p, ',' );
+		p = p ? p + 1 : nullptr;
+	}
+	auto dimOff = [&]() {
+		for( int g : off )
+			pl.SetF( "G" + std::to_string( g ) + " Dimmer", 0.0f );
+	};
+	dimOff();
+	std::vector< uint16_t > buf;
+	std::string out = "{\"mode\":\"hashlooks\",\"bundle\":\"" + std::string( bundle ) + "\",\"loop\":" + std::to_string( loopOn );
+	CC_SHA256_CTX all;
+	CC_SHA256_Init( &all );
+	auto scenario = [&]( const char* name, int n, std::function< void( int ) > step ) {
+		CC_SHA256_CTX c;
+		CC_SHA256_Init( &c );
+		for( int i = 0; i < n; ++i )
+		{
+			step( i );
+			Frame( pl, t, 128.0f );
+			HashTarget( t, c, buf );
+			CC_SHA256_Update( &all, buf.data(), (CC_LONG)( buf.size() * 2 ) );
+		}
+		unsigned char md[ CC_SHA256_DIGEST_LENGTH ];
+		CC_SHA256_Final( md, &c );
+		char hx[ 17 ];
+		for( int i = 0; i < 8; ++i )
+			snprintf( hx + 2 * i, 3, "%02x", md[ i ] );
+		out += std::string( ",\"" ) + name + "\":\"" + hx + "\",\"" + name + "_loop\":" + LoopStatusJson();
+	};
+	g_simTime = 0.0;
+	scenario( "base", 3, []( int ) {} );
+	scenario( "master", 3, [&]( int i ) {
+		if( i == 0 )
+		{
+			pl.SetF( "Master", 60.0f );
+			pl.SetF( "Exposure", 0.5f );
+		}
+	} );
+	scenario( "colors", 3, [&]( int i ) {
+		if( i == 0 )
+		{
+			pl.SetF( "G1 Color", 0.3f );
+			pl.SetF( "G1 Color Sat", 1.0f );
+			pl.SetF( "G2 Dimmer", 40.0f );
+			dimOff();
+		}
+	} );
+	scenario( "fx", 30, [&]( int i ) {
+		if( i == 0 )
+		{
+			pl.SetF( "G1 FX A", 1.0f );
+			pl.SetF( "G2 FX A", 1.0f );
+			pl.SetF( "G3 FX B", 1.0f );
+		}
+	} );
+	scenario( "colfx", 20, [&]( int i ) {
+		if( i == 0 )
+		{
+			pl.SetF( "G3 Col FX", 1.0f );
+			pl.SetF( "Col Palette", 1.0f );
+		}
+	} );
+	scenario( "flash", 10, [&]( int i ) { pl.SetF( "G2 Flash", i < 5 ? 1.0f : 0.0f ); } );
+	scenario( "tonemap", 3, [&]( int i ) {
+		if( i == 0 )
+		{
+			pl.SetF( "G1 FX A", 0.0f );
+			pl.SetF( "G2 FX A", 0.0f );
+			pl.SetF( "G3 FX B", 0.0f );
+			pl.SetF( "G3 Col FX", 0.0f );
+			pl.SetF( "Tonemap", 1.0f );
+			pl.SetF( "Dither", 0.0f );
+		}
+	} );
+	scenario( "blackout", 3, [&]( int i ) { pl.SetF( "Blackout", i == 1 ? 1.0f : 0.0f ); } );
+	unsigned char md[ CC_SHA256_DIGEST_LENGTH ];
+	CC_SHA256_Final( md, &all );
+	// Mirovanje (brez hasha): 3,5 s pri 30 fps; animirani skupini (animOff) ostaneta ugasnjeni -> plugin po 3 s
+	// odklopi predvajalnik (0 sej, 0 niti). Nato skupini prizgemo: animacija se mora vrniti.
+	if( !off.empty() && loopOn == 1 )
+	{
+		const auto t0 = Clock::now();
+		while( std::chrono::duration< double >( Clock::now() - t0 ).count() < 3.5 )
+		{
+			Frame( pl, t, 128.0f );
+			glFlush();
+			usleep( 33000 );
+		}
+		glFinish();
+		// nit za pospravljanje (Dispose) zapre sejo asinhrono: pocakamo, da stevci padejo (najvec 3 s)
+		for( int i = 0; i < 300; ++i )
+		{
+			int f = -1, players = 0, th = 0, se = 0;
+			if( !LoopStatus( f, players, th, se ) || players + th + se == 0 )
+				break;
+			Frame( pl, t, 128.0f );
+			glFinish();
+			usleep( 10000 );
+		}
+		out += ",\"idle_loop\":" + LoopStatusJson();
+		{
+			for( int g : off )
+				pl.SetF( "G" + std::to_string( g ) + " Dimmer", 100.0f );
+			const auto r0 = Clock::now();
+			int f = -1, players = 0, th = 0, se = 0;
+			double ms = -1;
+			for( int i = 0; i < 300; ++i )
+			{
+				Frame( pl, t, 128.0f );
+				glFinish();
+				if( LoopStatus( f, players, th, se ) && f >= 0 )
+				{
+					ms = std::chrono::duration< double, std::milli >( Clock::now() - r0 ).count();
+					break;
+				}
+				usleep( 10000 );
+			}
+			out += ",\"resume_ms\":" + std::to_string( ms ) + ",\"resume_loop\":" + LoopStatusJson();
+		}
+	}
+	char hx[ 65 ];
+	for( int i = 0; i < 32; ++i )
+		snprintf( hx + 2 * i, 3, "%02x", md[ i ] );
+	out += std::string( ",\"all\":\"" ) + hx + "\",\"fallback_logs\":" + std::to_string( FallbackLogs() ) + ",\"process_fails\":" +
+		   std::to_string( g_processFails ) + "}";
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	printf( "%s\n", out.c_str() );
+	return 0;
+}
+
+static int AnimFrames( const char* bundle, const char* lpack, const char* outdir, const char* list, int w, int h )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	if( !g_setLoopFrame || !g_loopStatus )
+	{
+		fprintf( stderr, "bundle has no loop test hooks\n" );
+		return 2;
+	}
+	// LPM_FAULT=k: vbrizgana napaka predvajalnika (LoopPlayer::SetTestFault), npr. 2 = dekoder od slicice 5
+	auto setFault = (void ( * )( int ))dlsym( g_bundle, "LpmTestLoopFault" );
+	if( setFault && getenv( "LPM_FAULT" ) )
+		setFault( atoi( getenv( "LPM_FAULT" ) ) );
+	Plugin pl;
+	if( !InitPlugin( pl, w, h ) )
+		return 2;
+	Target t;
+	t.Create( w, h );
+	pl.SetF( "Loop", 1.0f );
+	pl.SetF( "Dither", 0.0f );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+		return 2;
+	std::string out = "{\"mode\":\"animframes\",\"frames\":[";
+	std::vector< uint16_t > buf( (size_t)w * h * 4 );
+	bool first = true;
+	int bad    = 0;
+	for( const char* p = list; p && *p; )
+	{
+		const int k = atoi( p );
+		p           = strchr( p, ',' );
+		p           = p ? p + 1 : nullptr;
+		g_setLoopFrame( k );
+		int f = -1, live = 0, th = 0, se = 0, tries = 0;
+		for( ; tries < 2000; ++tries )
+		{
+			Frame( pl, t, 128.0f );
+			glFinish();
+			g_loopStatus( &f, &live, &th, &se );
+			if( f == k )
+				break;
+			usleep( 2000 );
+		}
+		// se en izris z isto slicico (prvi miren frame gre v predpomnilnik: preverimo tudi to pot)
+		Frame( pl, t, 128.0f );
+		Frame( pl, t, 128.0f );
+		glBindFramebuffer( GL_FRAMEBUFFER, t.fbo );
+		glReadPixels( 0, 0, w, h, GL_RGBA, GL_HALF_FLOAT, buf.data() );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		const std::string path = std::string( outdir ) + "/frame_" + std::to_string( k ) + ".f16";
+		WriteAll( path, std::string( (const char*)buf.data(), buf.size() * 2 ) );
+		bad += f != k;
+		out += std::string( first ? "" : "," ) + "{\"k\":" + std::to_string( k ) + ",\"shown\":" + std::to_string( f ) + ",\"tries\":" +
+			   std::to_string( tries ) + ",\"sessions\":" + std::to_string( se ) + "}";
+		first = false;
+	}
+	for( int i = 0; i < 5; ++i )
+		Frame( pl, t, 128.0f );
+	glFinish();
+	usleep( 50000 );
+	out += "],\"fallback_logs\":" + std::to_string( FallbackLogs() ) + ",\"failed\":" + std::to_string( bad ) + ",\"loop_after\":" + LoopStatusJson() +
+		   ",\"fallback_first\":" + FallbackFirstJson() + "}";
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	printf( "%s\n", out.c_str() );
+	return bad ? 1 : 0;
+}
+
+static int AnimPaced( const char* bundle, const char* lpack, int w, int h, int fps, double seconds )
+{
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	Plugin pl;
+	if( !InitPlugin( pl, w, h ) )
+		return 2;
+	Target t;
+	t.Create( w, h );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+		return 2;
+	int f = -1, players = 0, th = 0, se = 0;
+	for( int i = 0; i < 300 && f < 0; ++i )
+	{
+		Frame( pl, t, 128.0f );
+		glFinish();
+		usleep( 5000 );
+		if( !LoopStatus( f, players, th, se ) )
+			break;
+	}
+	std::vector< double > ms;
+	const auto t0 = Clock::now();
+	for( long i = 0;; ++i )
+	{
+		const auto due = t0 + std::chrono::microseconds( (long long)( i * 1000000.0 / fps ) );
+		if( std::chrono::duration< double >( due - t0 ).count() > seconds )
+			break;
+		while( Clock::now() < due )
+			usleep( 200 );
+		const auto a = Clock::now();
+		Frame( pl, t, 128.0f );
+		glFinish();
+		ms.push_back( std::chrono::duration< double, std::milli >( Clock::now() - a ).count() );
+	}
+	LoopStatus( f, players, th, se );
+	printf( "{\"mode\":\"animpaced\",\"fps\":%d,\"frames\":%d,\"frame_ms_mean\":%.4f,\"frame_ms_p50\":%.4f,\"frame_ms_p95\":%.4f,\"loop_frame\":%d,"
+			"\"sessions\":%d,\"fallback_logs\":%d}\n",
+			fps, (int)ms.size(), Mean( ms ), Pct( ms, 0.5 ), Pct( ms, 0.95 ), f, se, FallbackLogs() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	return 0;
+}
+
+static int AnimBeat( const char* bundle, const char* lpack, int sync, float bpm, double seconds )
+{
+	if( sync < 1 || sync > 6 )
+	{
+		fprintf( stderr, "sync must be 1..6\n" );
+		return 2;
+	}
+	// stevilo slicic iz .lanim ob paketu
+	std::string la = lpack;
+	if( la.size() > 6 && la.compare( la.size() - 6, 6, ".lpack" ) == 0 )
+		la.resize( la.size() - 6 );
+	lpm::LanimFile lf;
+	std::string lerr;
+	if( !lf.Open( la + ".lanim", lerr ) )
+	{
+		fprintf( stderr, "lanim: %s\n", lerr.c_str() );
+		return 2;
+	}
+	const int N = lf.Info().frames;
+	lf.Close();
+	if( !CreateContext() || !LoadBundle( bundle ) )
+		return 2;
+	LoopHooks();
+	auto want = (int ( * )())dlsym( g_bundle, "LpmTestLoopWant" );
+	if( !want || !g_loopStatus )
+		return 2;
+	Plugin pl;
+	if( !InitPlugin( pl, 540, 960 ) )
+		return 2;
+	Target t;
+	t.Create( 540, 960 );
+	pl.SetF( "Loop", 1.0f );
+	pl.SetF( "Loop Sync", (float)sync );
+	int frames = 0;
+	double maxMs = 0, totMs = 0;
+	g_simTime = 0.0;
+	if( !LoadScene( pl, t, lpack, frames, maxMs, totMs ) )
+		return 2;
+	static const double kBeats[] = { 0, 0.5, 1, 2, 4, 8, 16 };
+	g_simTime = 0.0;// ura od zacetka meritve z BPM testa (nalaganje je teklo s 128 BPM)
+	int f = -1, players = 0, th = 0, se = 0;
+	long wrong = 0, steady = 0, advanced = 0, jumpFrames = -1;
+	int lastWant = -1;
+	double simStart = -1;
+	const int total = (int)( seconds * 60 );
+	const int jumpAt = total / 2;
+	const auto t0 = Clock::now();
+	for( int i = 0; i < total; ++i )
+	{
+		const auto due = t0 + std::chrono::microseconds( (long long)i * 1000000 / 60 );
+		while( Clock::now() < due )
+			usleep( 200 );
+		if( i == jumpAt )
+			g_simTime += 0.37;// skok faze takta (resinhronizacija gostitelja)
+		Frame( pl, t, bpm );
+		glFlush();
+		LoopStatus( f, players, th, se );
+		const int w = want();
+		if( w < 0 )
+			continue;
+		if( simStart < 0 )
+			simStart = g_simTime;
+		if( lastWant >= 0 && i != jumpAt )
+			advanced += ( w - lastWant + N ) % N;
+		lastWant = w;
+		if( i > 30 && i < jumpAt )
+		{
+			++steady;
+			wrong += f != w;
+			if( f != w && getenv( "LPM_TRACE" ) )
+				fprintf( stderr, "TRACE i=%d want=%d shown=%d sim=%.4f\n", i, w, f, g_simTime );
+		}
+		if( i >= jumpAt && jumpFrames < 0 && f == w )
+			jumpFrames = i - jumpAt;
+	}
+	// pricakovan premik zahtev: (cas simulacije brez skoka) x BPM / 60 / dolzina loopa x stevilo slicic
+	const double expected = ( g_simTime - simStart - 0.37 ) * bpm / 60.0 / kBeats[ sync ] * N;
+	printf( "{\"mode\":\"animbeat\",\"sync\":%d,\"bpm\":%.1f,\"steady_frames\":%ld,\"shown_not_wanted\":%ld,\"want_advanced\":%ld,"
+			"\"want_expected\":%.1f,\"jump_frames_to_target\":%ld,\"sessions\":%d,\"fallback_logs\":%d}\n",
+			sync, bpm, steady, wrong, advanced, expected, jumpFrames, se, FallbackLogs() );
+	Call( FF_DEINSTANTIATE_GL, U( 0 ), pl.inst );
+	return 0;
+}
+
 int main( int argc, char** argv )
 {
 	@autoreleasepool
 	{
 		if( argc >= 2 && !strcmp( argv[ 1 ], "effects" ) )
 			return TestEffects();
+		if( argc >= 7 && !strcmp( argv[ 1 ], "animbeat" ) )
+			return AnimBeat( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), (float)atof( argv[ 5 ] ), atof( argv[ 6 ] ) );
+		if( argc >= 8 && !strcmp( argv[ 1 ], "animpaced" ) )
+			return AnimPaced( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), atoi( argv[ 5 ] ), atoi( argv[ 6 ] ), atof( argv[ 7 ] ) );
+		if( argc >= 6 && !strcmp( argv[ 1 ], "hashlooks" ) )
+			return HashLooks( argv[ 2 ], argv[ 3 ], atoi( argv[ 4 ] ), atoi( argv[ 5 ] ), argc > 6 ? atoi( argv[ 6 ] ) : -1, argc > 7 ? argv[ 7 ] : "" );
+		if( argc >= 6 && !strcmp( argv[ 1 ], "animframes" ) )
+			return AnimFrames( argv[ 2 ], argv[ 3 ], argv[ 4 ], argv[ 5 ], argc > 7 ? atoi( argv[ 6 ] ) : 1080, argc > 7 ? atoi( argv[ 7 ] ) : 1920 );
+		if( argc >= 5 && !strcmp( argv[ 1 ], "loopplayer" ) )
+			return LoopTest( argv[ 2 ], argv[ 3 ], argv[ 4 ], argc > 5 ? atoi( argv[ 5 ] ) : 600, argc > 6 ? atoi( argv[ 6 ] ) : 60,
+							 argc > 7 ? atoi( argv[ 7 ] ) : 0 );
+		if( argc >= 5 && !strcmp( argv[ 1 ], "lanim" ) )
+			return LanimTest( argv[ 2 ], argv[ 3 ], argv[ 4 ] );
 		if( argc >= 3 && !strcmp( argv[ 1 ], "params" ) )
 			return Params( argv[ 2 ] );
 		if( argc >= 5 && !strcmp( argv[ 1 ], "scenarios" ) )

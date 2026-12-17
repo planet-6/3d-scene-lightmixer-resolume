@@ -30,7 +30,7 @@ echo "== lint"
 python3 "$ROOT/tools/perf_lint.py" || fail "perf_lint (plugin)"
 # host in orodja: zamenljivi znaki (pravilo velja za vse kodne datoteke)
 python3 "$ROOT/tools/perf_lint.py" "$ROOT"/ffgl/harness/*.mm "$ROOT"/tools/*.py "$ROOT"/tools/*.sh \
-  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt "$ROOT"/tools/release/Install.command || fail "perf_lint (tools)"
+  "$ROOT"/tools/test_scene/*.py "$ROOT"/tools/test_scene/*.sh "$ROOT"/blender/*.py "$ROOT"/blender/anim/*.py "$ROOT"/blender/render/*.py "$ROOT"/blender/render/*.sh "$ROOT"/ffgl/LightPassMixer/CMakeLists.txt "$ROOT"/tools/release/Install.command || fail "perf_lint (tools)"
 echo "== build"
 [ -f "$B/CMakeCache.txt" ] || cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release > /dev/null || fail "cmake configure"
 BUILD_LOG=$(cmake --build "$B" -j 4 2>&1) || { echo "$BUILD_LOG" | grep -E "error" | head -20; fail "build"; }
@@ -85,6 +85,56 @@ echo "== lifecycle"; "$H" lifecycle "$REL" "$PACK" 6 2>/dev/null | record lifecy
 ln "$PACK" "$TMP/fadeB.lpack" || fail "cannot link fadeB.lpack"
 echo "== twopass"; "$H" twopass "$REL" "$PACK" "$TMP/fadeB.lpack" 2>/dev/null | record twopass || fail "no result for twopass"
 "$H" twopass "$DBG" "$PACK" "$TMP/fadeB.lpack" nohoststate 2>/dev/null | record twopass_debug || fail "no result for twopass_debug"
+# Animiran loop (.lanim), samo ce so testni paketi na disku (renders/ ni v gitu; naredi jih
+# blender/anim/lanim_tool.py build iz renders/flag_loop): bralnik, bit-identiteta brez animacije (Loop izklopljen,
+# animirani skupini na 0) proti istemu paketu brez .lanim, tocnost proti formuli orodja, Debug bundle (GL stanje),
+# predvajalnik (kadenca, pomnilnik dekoderja) in hitrost pri 1080 x 1920.
+ANIM="$ROOT/renders/flag_loop/anim"
+# Blenderjev Python (numpy, OpenImageIO); LPM_BLENDER_PY ga preglasi, sicer najnovejsa razlicica v Blender.app
+BP="${LPM_BLENDER_PY:-$(ls -d "$(dirname "$BLENDER")"/../Resources/*/python/bin/python3* 2>/dev/null | sort -V | tail -1)}"
+if [ -f "$ANIM/flag_75.lanim" ] && [ -f "$ANIM/flag_100.lanim" ] && [ -f "$ANIM/flag_75_sub.lanim" ]; then
+  echo "== anim"
+  [ -x "$BP" ] || fail "Blender Python not found (set LPM_BLENDER_PY)"
+  "$H" lanim "$ANIM/flag_75.lanim" "$ANIM/flag_75.lpack" "$TMP" 2>/dev/null | record anim_reader || fail "no result for anim_reader"
+  ln "$ANIM/flag_75_sub.lpack" "$TMP/sub_nolanim.lpack" || fail "cannot link sub_nolanim.lpack"
+  "$H" hashlooks "$REL" "$TMP/sub_nolanim.lpack" 540 960 1 4,5 2>/dev/null | record anim_hash_ref || fail "no result for anim_hash_ref"
+  "$H" hashlooks "$REL" "$ANIM/flag_75_sub.lpack" 540 960 1 4,5 2>/dev/null | record anim_hash_off45 || fail "no result for anim_hash_off45"
+  "$H" hashlooks "$REL" "$TMP/sub_nolanim.lpack" 540 960 0 2>/dev/null | record anim_hash_ref0 || fail "no result for anim_hash_ref0"
+  "$H" hashlooks "$REL" "$ANIM/flag_75_sub.lpack" 540 960 0 2>/dev/null | record anim_hash_loop0 || fail "no result for anim_hash_loop0"
+  for p in 75 100; do
+    "$H" animframes "$REL" "$ANIM/flag_$p.lpack" "$TMP" 0,15 1080 1920 2>/dev/null | record anim_frames_$p || fail "no result for anim_frames_$p"
+    "$BP" -I "$ROOT/blender/anim/lanim_tool.py" compare-plugin "$ANIM/flag_$p.lanim" "$ANIM/flag_$p.lpack" "$TMP" --frames 0,15 --work "$TMP" 2>/dev/null \
+      | record anim_accuracy_$p || fail "no result for anim_accuracy_$p"
+    rm -f "$TMP"/frame_*.f16
+  done
+  "$H" animframes "$DBG" "$ANIM/flag_100.lpack" "$TMP" 0,15 1080 1920 2>/dev/null | record anim_frames_debug || fail "no result for anim_frames_debug"
+  rm -f "$TMP"/frame_*.f16
+  for p in 75 100; do
+    # referenca (ffmpeg) za primerjavo kod v GL in celovitost povrsin; samo za ta test, nato pobrisana
+    "$BP" -I "$ROOT/blender/anim/lanim_tool.py" decode "$ANIM/flag_$p.lanim" "$TMP/ref_$p.yuv" > /dev/null 2>&1 || fail "cannot decode reference for $p"
+    "$H" loopplayer "$ANIM/flag_$p.lanim" "$ANIM/flag_$p.lpack" "$TMP/ref_$p.yuv" 150 60 0 2>/dev/null | record anim_player_$p || fail "no result for anim_player_$p"
+    rm -f "$TMP/ref_$p.yuv"
+    "$H" bench "$REL" "$ANIM/flag_$p.lpack" 1080 1920 600 1 0 0 2>/dev/null | record anim_bench_$p || fail "no result for anim_bench_$p"
+  done
+  # 4K izhod (P6): animirana vsota v locljivosti paketa, nato ena povecava (dvoprehodno), tocnost in Debug (GL stanje)
+  "$H" animframes "$REL" "$ANIM/flag_75.lpack" "$TMP" 15 2160 3840 2>/dev/null | record anim_frames_4k || fail "no result for anim_frames_4k"
+  "$BP" -I "$ROOT/blender/anim/lanim_tool.py" compare-plugin "$ANIM/flag_75.lanim" "$ANIM/flag_75.lpack" "$TMP" --frames 15 --work "$TMP" --scale 2 2>/dev/null \
+    | record anim_accuracy_4k || fail "no result for anim_accuracy_4k"
+  rm -f "$TMP"/frame_*.f16
+  "$H" animframes "$DBG" "$ANIM/flag_75.lpack" "$TMP" 15 2160 3840 2>/dev/null | record anim_frames_4k_debug || fail "no result for anim_frames_4k_debug"
+  rm -f "$TMP"/frame_*.f16
+  "$H" bench "$REL" "$ANIM/flag_75.lpack" 2160 3840 300 1 0 0 2>/dev/null | record anim_bench_4k || fail "no result for anim_bench_4k"
+  if [ -f "$ANIM/flag_75_4k.lanim" ]; then
+    "$H" bench "$REL" "$ANIM/flag_75_4k.lpack" 2160 3840 300 1 0 0 2>/dev/null | record anim_bench_4kpack || fail "no result for anim_bench_4kpack"
+  fi
+  # Loop Sync na takt: 1 beat pri 120 BPM (60 slicic loopa na sekundo pri 60 fps izhoda), skok faze takta
+  "$H" animbeat "$REL" "$ANIM/flag_75.lpack" 2 120 3 2>/dev/null | record anim_beat || fail "no result for anim_beat"
+  # dve instanci iste scene: en deljen predvajalnik (ena seja dekoderja)
+  "$H" bench "$REL" "$ANIM/flag_75.lpack" 1080 1920 300 2 0 0 2>/dev/null | record anim_bench_2inst || fail "no result for anim_bench_2inst"
+else
+  echo "== anim: SKIPPED (no test packs in $ANIM)"
+  echo '{"skipped": 1}' | record anim_skipped || fail "cannot record anim_skipped"
+fi
 echo "== bench"
 "$H" bench "$REL" "$PACK" 1280 720 600 1 3 0 2>/dev/null | record bench_720p_dynamic || fail "no result for bench_720p_dynamic"
 "$H" bench "$REL" "$PACK" 1280 720 600 1 0 2 2>/dev/null | record bench_720p_static || fail "no result for bench_720p_static"

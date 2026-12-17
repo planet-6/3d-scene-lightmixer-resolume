@@ -30,5 +30,17 @@
     "reload_growth_mb": 2.0,
     "lifecycle_growth_mb": 2.0
   },
-  "fx_cpu_us_64_fixtures": 20.0
+  "fx_cpu_us_64_fixtures": 20.0,
+  "anim": {
+    "_comment": "Animiran loop (renders/flag_loop/anim, 13 passov, paket 1080 x 1920), doloceno 17. 12. 2026: ~20 % nad izmerjenim. Izmerjeno: frame_ratio profil 75 7,7-8,4, profil 100 8,2-8,7 (statika istega paketa 5,1-5,4); dekoder 40 / 147 MB; tocnost 0,00025 / 0,0019. 4K (P6, 2160 x 3840 izhod): 1080p paket dvoprehodno 3,05 (statika 2,6), 4K paket z 1080p ostankom 7,9 (statika 4,9).",
+    "frame_ratio_75": 10.0,
+    "frame_ratio_100": 10.5,
+    "frame_ratio_4k_75": 3.7,
+    "frame_ratio_4kpack_75": 9.5,
+    "decoder_mb_75": 50.0,
+    "decoder_mb_100": 170.0,
+    "mean_abs_err": 0.001,
+    "max_abs_err": 0.01,
+    "lifecycle_growth_mb": 2.0
+  }
 }

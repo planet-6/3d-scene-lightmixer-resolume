@@ -16,6 +16,19 @@ No Wire required.
 
 A bundle is one `.lpack` file: every light pass of one Blender scene, packed for the GPU, plus the group table the plugin shows as strips. The scripts in `blender/` work on your own saved `.blend`: they add only what the bundle needs, check the render and pack it. Scenes, renders and packs are not in git (see `.gitignore`).
 
+### Quick start: one command
+
+Set up the scene as in the next section and save it. Then run, from the repo root:
+
+```sh
+tools/make_pack.sh scene.blend                  # static pack, ~1 to 2 min for one frame
+tools/make_loop.sh scene.blend --profile 75     # animated loop (.lpack + .lanim), see "Animated loops"
+```
+
+`make_pack.sh` runs steps 1 to 4 below. It renders one frame the memory-safe way (`blender/render/render_loop.sh`), shows an image of the numbered lights and asks for the groups, then checks and exports the pack. It prints where the pack is (`lightpass/<scene>.lpack` next to the `.blend`). `--groups "Walls: 1-4 8-5; Ceiling: 9 10"` skips the question; `--frame N` picks the frame.
+
+The render step runs one Blender process per frame, on the GPU only, with a memory guard (6 GB per process by default, `--limit-mb`). A single Blender process that renders many frames leaks memory, so do not render loops with `blender -b -a`. `BLENDER=/path/to/Blender` selects another Blender.
+
 ### What you set up yourself
 
 The scripts do not touch any of this. Where the bundle depends on it, they stop with a message instead of changing it.
@@ -29,7 +42,7 @@ The scripts do not touch any of this. Where the bundle depends on it, they stop 
 - **GPU:** Preferences > System > Cycles Render Devices > Metal, plus Render Properties > Device > GPU Compute. Preferences belong to the Mac, not the `.blend`. Without Metal, Cycles silently renders on the CPU (much slower).
 - **Clamping off** (Light Paths > Clamping, both 0), so the passes add up exactly. `setup_passes.py` warns if it is on.
 - **Colour management:** any setting works. The pass EXR is always written as Linear Rec.709 (what the plugin expects), whatever the working space or view transform.
-- **Groups file (the strips in Arena):** `<blend name>.groups.json` next to the `.blend`. Each key is one strip (`G1` to `G8` in file order, at most 8, ASCII names); its list holds the strip's light groups in chase order, with every light group exactly once. Without the file, each light group is its own strip, which works only up to 8 light groups. To keep the same settings with another background of the same rig, use the same groups in the same order (see "Switching scenes").
+- **Groups file (the strips in Arena):** `<blend name>.groups.json` next to the `.blend`. `group_lights.py` (step 2b, part of `make_pack.sh`) writes it for you from an image of the numbered lights. Each key is one strip (`G1` to `G8` in file order, at most 8, ASCII names); its list holds the strip's light groups in chase order, with every light group exactly once. Without the file, each light group is its own strip, which works only up to 8 light groups. To keep the same settings with another background of the same rig, use the same groups in the same order (see "Switching scenes").
   ```json
   {"Column LEDs": ["col_L1", "col_L2", "col_L3"], "Statue": ["statue"], "Ambient": ["ambient"]}
   ```
@@ -44,6 +57,7 @@ Run these from the repo root, or give the full path to the scripts. Each script 
 B=/Applications/Blender.app/Contents/MacOS/Blender
 $B -b --python-exit-code 1 scene.blend --python blender/setup_passes.py                 # 1. passes + EXR output, saves the .blend
 $B -b scene.blend -f 1                                                                  # 2. render frame 1 (or F12 in Blender)
+$B -b --python-exit-code 1 scene.blend --python blender/group_lights.py -- --frame 1    # 2b. choose light groups (asks)
 $B -b --python-exit-code 1 scene.blend --python blender/verify_passes.py -- --frame 1   # 3. check, write scene.json
 $B -b --python-exit-code 1 scene.blend --python blender/export_pack.py                  # 4. write lightpass/scene.lpack
 ```
@@ -56,6 +70,14 @@ $B -b --python-exit-code 1 scene.blend --python blender/export_pack.py          
 
    Run it again after adding or renaming light groups or changing Render > Denoise.
 2. Render one frame. The main image goes to your output path; the bundle uses only the EXR.
+
+   2b. `group_lights.py [-- --frame N] [--exr EXR] [--groups FILE] [--set SPEC] [--sheet-only] [--no-open]` (optional, recommended).
+   It writes `DIR/<blend name>_lights.png`: all lights together, each numbered where it shines most, and every light on its own.
+   It suggests groups from the names (`wall_L1..4` -> `Wall L`; with more than 8 names, left and right are merged into one
+   group that runs in a circle) and asks for the groups, one per line: `Walls: 1-4 8-5` (numbers from the image, ranges forward
+   or backward, or light group names). The order is the chase order. Enter keeps the suggestion. It then writes the groups file
+   (default as in step 3) and `DIR/<blend name>_groups.png`, which shows each group's chase path. `--set "Walls: 1-4 8-5; Ceiling: 9 10"`
+   writes without asking; `--sheet-only` only makes the image and prints the suggestion. If the groups file exists, it is the suggestion.
 3. `verify_passes.py [-- --frame N] [--groups FILE]`. `N` defaults to the scene's current frame (what F12 renders). The script prints `VERIFY {...}` and one `PASS <name> {mean, max, pct_over_1}` line per pass (`pct_over_1` is the share of pixels above 1.0; the pack keeps them). Then it writes `DIR/scene.json`. It writes no `scene.json` and stops in these cases:
    - the EXR is not Linear Rec.709;
    - the groups file leaves out a light group, lists one twice or names an unknown one;
@@ -102,6 +124,24 @@ The plugin writes to Arena's log, `~/Library/Logs/Resolume Arena/Resolume Arena 
 
 On a failed load a running clip keeps its current scene (`(keeping the current scene)` at the end of the line). After fixing the file, pick the same path again: it reloads when the last load failed or the file is newer.
 
+## Animated loops (.lanim, optional)
+
+A scene can move (a waving flag, a moving reflection) while every light stays live-mixable. The static mode is unchanged: a `.lpack` without a `.lanim` next to it gets nothing extra (no thread, no decoder session, no memory, no work), and its output is bit-identical to v4.1.1.
+
+- The animated scene's `.lpack` holds the **time mean** of every pass (it plays like any static pack). Next to it, `<scene>.lanim` holds the moving part: per pass, the difference to the mean inside tight rectangles around the motion, as an all-intra HEVC 10-bit atlas, bound to the pack by a SHA-256 of its pixels. The profile is named after the core render's resolution: **75** (core at 75 %, 4:2:0) or **100** (core at 100 %, 4:4:4).
+- `Loop` (top block, on by default) plays it. The plugin decodes with one hardware VideoToolbox session per instance (only when a `.lanim` is found), zero-copy into GL (IOSurface), and mixes each animated pass as `DC + residual` in a separate shader; other passes, the output cache and the two-pass mix work as before. Any error (missing hardware decoder, damaged file, `.lanim` of another pack) logs one line and the scene stays static.
+- Output larger than the pack (at least 1.5x the pixels, e.g. a 1080p pack in a 4K composition): animated passes are mixed at pack resolution and upscaled once (like the static two-pass mix), so the residual curve is applied on pack texels; 1080p pack in 4K costs about the same as the static scene. If the host GL state does not allow it (blend, scissor or colour mask set), it draws in one pass, which differs slightly on sharp edges.
+- Clock: `Loop Sync` Free plays the loop at its own fps; a beat length (1/2 beat to 4 bars) locks the whole loop to that many beats of the shared FX clock, so every clip and instance shows the same frame and a host phase jump lands on the right frame at once (every frame is a keyframe). The loop start is aligned to the clock's bar count since the clock started, not to the song's bar number. Clips of one scene should use the same `Loop Sync`: they share one decoder, and different settings make it alternate between frames. Instances of one scene share one decoder session; the session opens on the first lit animated pass and closes after 3 s without one.
+- Making one: `tools/make_loop.sh scene.blend --profile 75` (or `100`). The scene must loop seamlessly from `frame_start` to `frame_end`, with an even number of frames (at least 30). The script:
+  1. renders a scout (whole frame at 25 %, every second frame) and finds the crop around the motion and the passes that reflect outside it (`blender/anim/lanim_plan.py`; image `lightpass/<scene>_<profile>_plan.png`: crop green, motion red, reflections yellow);
+  2. renders the first base and core frame, prints an estimate of GPU time and disk space, and asks before going on (`--yes` skips the question);
+  3. asks for the light groups (as in `make_pack.sh`), so you can leave during the long render;
+  4. renders the base (5 frames) and the core (every frame, crop only), builds and checks `lightpass/<scene>_<profile>.lpack` and `.lanim`.
+
+  A second run continues where it stopped: rendered frames are skipped. Each render folder keeps a stamp (frame range, resolution, render settings, crop); if it does not match, the script stops. After you change the scene itself (animation, lights, materials), run with `--fresh`, which deletes this profile's loop renders and plan first. Without a terminal, `--yes` and an existing `<scene>.groups.json` (or `--groups`) let it run unattended. Measured on the test scene (1080 x 1920, 13 passes, 5 s at 30 fps, profile 75): 68 min GPU, 8.4 GB of renders, 10 MB `.lanim`, about 10 min to build.
+- What the script does by hand: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; 75 % or 100 %, matching the profile), with the denoise guides kept. Then `blender/anim/lanim_tool.py build --profile 75` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`; it stops if the core resolution does not match the profile. `lanim_tool.py check` verifies a pair. Typical size: profile 75 ~2 MB, profile 100 ~6.4 MB per loop second.
+- Tests: `lpm_harness lanim` (reader accepts good and rejects damaged files), `loopplayer` (cadence, codes, memory, faults), `hashlooks` (bit-identity of the static path), `animframes` with `lanim_tool.py compare-plugin` (accuracy against the tool's formula).
+
 ## .lpack format (v1)
 
 - A 4096-byte ASCII header (see `export_pack.py`), then raw `GL_RGB9_E5` layers (4 bytes/pixel, rows bottom-up).
@@ -117,12 +157,12 @@ The panel is ordered **by function, not by group**: what you play is at the top 
 
 | Block (Arena group) | Parameters |
 |---|---|
-| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `All Color` (RGB picker), `All Color Mix` %, `Scene Fade` s (v4.1, "Cut" at 0) |
+| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `All Color` (RGB picker), `All Color Mix` %, `Scene Fade` s (v4.1, "Cut" at 0), `Loop` (v4.2, animated loop on/off; no effect without a `.lanim`) |
 | Strips (no group), 8 slots | `G<n> Dimmer` %, directly followed by `G<n> Color` (HSBA picker) |
 | `FX A`, `FX B` | `Form` (Chase, Wave, Pulse, Strobe, Ramp, Random), `Rate` (4 bars to 1/8 beat), `Size` %, `Phase` deg, `Width` %, `Dir` (Fwd, Back, Bounce, Out, In, Random), then 8 member toggles `G<n> FX A` |
 | `Color FX` | `Col Mode` (Static, Step, Fade), `Col Palette` (A-B, Rainbow, Fire, Ice, Neon, Sunset, Warm-Cool, RGB), `Col Rate`, `Col Phase` deg, `Col Size` %, `Color A` and `Color B` (RGB pickers), then 8 toggles `G<n> Col FX` |
 | `Flash` | 8 toggles `G<n> Flash` |
-| `Output` | `Exposure` EV, `Tonemap` (Clip / Soft), `Dither` |
+| `Output` | `Exposure` EV, `Tonemap` (Clip / Soft), `Dither`, `Loop Sync` (v4.2: Free, 1/2 beat, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars) |
 
 UI rules:
 - **Static names** (`G1 Dimmer`, `G3 FX A`, at most 16 characters) are what Arena stores and MIDI-maps. **Display names** follow the loaded scene: the dimmer and every toggle show the Blender group name (`Column LEDs`, without a suffix Arena would cut off); the colour row shows `Color`, because it sits directly under its dimmer.
@@ -133,7 +173,7 @@ UI rules:
 
 Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|group|visibility`):
 - Existing rows never change; new parameters go at the end (the `Output` block is last, so new global settings land there).
-- Each block has hidden **spare slots** (`Spare 2`, `FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
+- Each block has hidden **spare slots** (`FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`; the top block's spares became `Scene Fade` in v4.1 and `Loop` in v4.2). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
 - v3 replaced the v2 layout (grouped by group) and v4 added the RGB colours (12. 12. 2026), both before any show used them. Compositions saved with an older layout load with wrong values; re-create the clip.
 
 ### FX semantics

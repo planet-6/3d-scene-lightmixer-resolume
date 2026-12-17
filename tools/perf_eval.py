@@ -133,6 +133,84 @@ def main():
         check("reload_growth_mb", round(d["footprint_reloaded_mb"] - d["footprint_loaded_mb"], 1), mem["reload_growth_mb"])
     check("lifecycle_growth_mb", res.get("lifecycle", {}).get("growth_mb"), mem["lifecycle_growth_mb"])
 
+    # Animiran loop: samo, ce je perf_check nasel testne pakete (renders/flag_loop/anim); sicer vidna oznaka
+    if "anim_skipped" in res:
+        info.append("anim: SKIPPED (no test packs in renders/flag_loop/anim)")
+    if "anim_reader" in res:
+        an = budget["anim"]
+        check("anim_reader.failed (good accepted, damaged rejected)", res["anim_reader"].get("failed"), 0)
+        ref_on, lanim_on, ref_off, lanim_off = (res.get(k, {}) for k in ("anim_hash_ref", "anim_hash_off45", "anim_hash_ref0", "anim_hash_loop0"))
+        scen = ("base", "master", "colors", "fx", "colfx", "flash", "tonemap", "blackout", "all")
+        same = lambda a, b: bool(a.get("all")) and all(a.get(k) == b.get(k) for k in scen)
+        clean = lambda d: d.get("process_fails", 1) + d.get("fallback_logs", 1)
+        check("anim identity: Loop on, animated groups off (all scenario hashes)", 0 if same(ref_on, lanim_on) else 1, 0)
+        check("anim identity: Loop off (all scenario hashes)", 0 if same(ref_off, lanim_off) else 1, 0)
+        check("anim identity runs: process_fails + fallback_logs", sum(clean(d) for d in (ref_on, lanim_on, ref_off, lanim_off)), 0)
+        check("anim Loop on run had a live player", 0 if lanim_on.get("blackout_loop", {}).get("players", 0) >= 1 else 1, 0)
+        il = lanim_on.get("idle_loop", {})
+        check("anim idle (3 s without animated pass): players + threads + sessions", il.get("players", 1) + il.get("threads", 1) + il.get("sessions", 1), 0)
+        rm = lanim_on.get("resume_ms")
+        check("anim resume after idle (ms to first frame)", rm, 500.0, ok=rm is not None and 0 <= rm <= 500.0)
+        for lab in ("anim_frames_4k", "anim_frames_4k_debug"):
+            d = res.get(lab, {})
+            check(lab + ".failed + fallback_logs", d.get("failed", 1) + d.get("fallback_logs", 1), 0)
+        d = res.get("anim_accuracy_4k", {})
+        check("anim_accuracy_4k.mean_abs_err (two-pass, vs formula upscaled)", d.get("mean_abs_err"), an["mean_abs_err"])
+        check("anim_accuracy_4k.max_abs_err", d.get("max_abs_err"), an["max_abs_err"])
+        for lab, lim in (("anim_bench_4k", "frame_ratio_4k_75"), ("anim_bench_4kpack", "frame_ratio_4kpack_75")):
+            b = res.get(lab)
+            if b is None and lab == "anim_bench_4kpack":
+                continue
+            b = b or {}
+            check(lab + ".loop running", 0 if b.get("loop_start_frame", -1) >= 0 else 1, 0)
+            check(lab + ".frame_ratio (2160x3840)", b.get("frame_ratio"), an[lim])
+            check(lab + ".process_fails + fallback_logs + glerror", b.get("process_fails", 1) + b.get("fallback_logs", 1) + b.get("glerror", 1), 0)
+            check(lab + ".black_output (1 = black)", None if "out_mean_min" not in b else (1 if b["out_mean_min"] < MIN_OUT_MEAN else 0), 0)
+            check(lab + ".dynamic_frames_unchanged", (b["verify_frames"] - b["verify_changed"]) if "verify_frames" in b else None, 0)
+            td = b.get("twopass_draws")
+            if lab == "anim_bench_4k":
+                check(lab + ".two-pass draws (1080p pack in 4K)", td, 1, ok=td is not None and td > 0)
+            else:
+                check(lab + ".two-pass draws (4K pack in 4K: none)", td, 0, ok=td == 0)
+            if b:
+                info.append("%s: frame %.3f ms, floor %.3f ms" % (lab, b.get("frame_ms", 0), b.get("floor_frame_ms", 0)))
+        bt = res.get("anim_beat", {})
+        check("anim_beat.shown_not_wanted + fallback_logs", bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1), 0, ok=bt.get("steady_frames", 0) > 0 and bt.get("shown_not_wanted", 1) + bt.get("fallback_logs", 1) == 0)
+        check("anim_beat.speed (|requested - expected| frames)", abs(bt.get("want_advanced", 0) - bt.get("want_expected", 1e9)), 3.0)
+        check("anim_beat.jump_frames_to_target", bt.get("jump_frames_to_target"), 3, ok=bt.get("jump_frames_to_target") is not None and 0 <= bt["jump_frames_to_target"] <= 3)
+        b2 = res.get("anim_bench_2inst", {}).get("loop_running") or {}
+        check("anim 2 instances: one shared decoder session", 0 if b2.get("sessions") == 1 and b2.get("players") == 1 else 1, 0)
+        lp = lanim_off.get("blackout_loop", {})
+        check("anim Loop off: players + threads + sessions", lp.get("players", 1) + lp.get("threads", 1) + lp.get("sessions", 1), 0)
+        for lab in ("anim_frames_75", "anim_frames_100", "anim_frames_debug"):
+            d = res.get(lab, {})
+            check(lab + ".failed + fallback_logs", d.get("failed", 1) + d.get("fallback_logs", 1), 0)
+        for p in ("75", "100"):
+            d = res.get("anim_accuracy_" + p, {})
+            check("anim_accuracy_%s.mean_abs_err (plugin vs tool formula)" % p, d.get("mean_abs_err"), an["mean_abs_err"])
+            check("anim_accuracy_%s.max_abs_err" % p, d.get("max_abs_err"), an["max_abs_err"])
+        for p in ("75", "100"):
+            d = res.get("anim_player_" + p, {})
+            check("anim_player_%s.warmup_ok" % p, 0 if d.get("warmup_ok") == 1 else 1, 0)
+            check("anim_player_%s.late + shown_wrong + no_frame + decode_errors" % p,
+                  d.get("late", 1) + d.get("shown_wrong", 1) + d.get("no_frame", 1) + d.get("decode_errors", 1), 0)
+            check("anim_player_%s.gl_vs_ffmpeg_bad_px" % p, d.get("gl_vs_ffmpeg_bad_px") if d.get("gl_vs_ffmpeg_checked_px", 0) > 0 else None, 0)
+            check("anim_player_%s.integrity_bad" % p, d.get("integrity_bad") if d.get("integrity_checked", 0) > 0 else None, 0)
+            dm = d.get("decoder_footprint_mb")
+            check("anim_player_%s.decoder_footprint_mb" % p, dm, an["decoder_mb_" + p], ok=dm is not None and 0 < dm <= an["decoder_mb_" + p])
+            check("anim_player_%s.lifecycle_cycles" % p, 12 - d.get("lifecycle_cycles", 0), 0)
+            check("anim_player_%s.sessions_after_idle (clip not rendering)" % p, d.get("sessions_after_idle"), 0, ok=d.get("sessions_after_idle") == 0)
+            check("anim_player_%s.lifecycle_growth_mb" % p, d.get("lifecycle_growth_mb"), an["lifecycle_growth_mb"])
+            b = res.get("anim_bench_" + p, {})
+            lab = "anim_bench_" + p
+            check(lab + ".loop running", 0 if b.get("loop_start_frame", -1) >= 0 else 1, 0)
+            check(lab + ".frame_ratio (1080x1920)", b.get("frame_ratio"), an["frame_ratio_" + p])
+            check(lab + ".process_fails + fallback_logs + glerror", b.get("process_fails", 1) + b.get("fallback_logs", 1) + b.get("glerror", 1), 0)
+            check(lab + ".black_output (1 = black)", None if "out_mean_min" not in b else (1 if b["out_mean_min"] < MIN_OUT_MEAN else 0), 0)
+            check(lab + ".dynamic_frames_unchanged", (b["verify_frames"] - b["verify_changed"]) if "verify_frames" in b else None, 0)
+            if b:
+                info.append("%s: frame %.3f ms, floor %.3f ms" % (lab, b.get("frame_ms", 0), b.get("floor_frame_ms", 0)))
+
     ok = all(r["ok"] for r in rows)
     report = {"ok": ok, "pack_vram_mb": round(vram, 1), "checks": rows, "results": res}
     json.dump(report, open(os.path.join(PERF, "report.json"), "w"), indent=2)

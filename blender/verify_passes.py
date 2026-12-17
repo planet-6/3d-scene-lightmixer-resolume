@@ -11,7 +11,8 @@ vozlisca LPM_EXR v kompozitorju (izhodna mapa iz setup_passes.py) in:
 
 Skupine: JSON datoteka {"ime skupine": ["light group", ...], ...}, najvec 8 skupin, vsaka
 light group natanko enkrat, vrstni red fikstur = vrstni red chasea. Privzeto <ime .blend>.groups.json
-poleg .blend. Ce datoteke ni in je light groups najvec 8, je vsaka svoja skupina.
+poleg .blend; najlazje jo napise group_lights.py (slika ostevilcenih luci in vprasanje).
+Ce datoteke ni in je light groups najvec 8, je vsaka svoja skupina.
 
 Zagon:
     blender -b scena.blend --python blender/verify_passes.py [-- --frame N] [--groups DATOTEKA]
@@ -72,8 +73,8 @@ def load_groups(path, fixtures):
     if not os.path.exists(path):
         if len(fixtures) > MAX_GROUPS:
             template = json.dumps({"Group 1": fixtures}, indent=2)
-            stop("%d light groups, plugin pa pokaze najvec %d skupin. Napisi %s, npr.:\n%s"
-                 % (len(fixtures), MAX_GROUPS, path, template))
+            stop("%d light groups, plugin pa pokaze najvec %d skupin. Pozeni group_lights.py (slika luci in vprasanje) "
+                 "ali napisi %s, npr.:\n%s" % (len(fixtures), MAX_GROUPS, path, template))
         print("LPM verify: ni datoteke s skupinami, vsaka light group je svoja skupina")
         return [(f, [f]) for f in fixtures]
     try:
