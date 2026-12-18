@@ -20,7 +20,7 @@
 #   --groups  skupine brez vprasanja (brez terminala se uporabi obstojeca <ime>.groups.json)
 #   --yes     brez vprasanja za oceno
 #   --fresh   pobrise prejsnje renderje tega profila (loop_scout, loop_base, loop_core_<profil>) in nacrt
-#   BLENDER, LPM_FFMPEG, LPM_FFPROBE (okolje) = poti do orodij (privzeto Blender.app, ffmpeg najprej iz Homebrew, nato iz PATH)
+#   BLENDER, LPM_FFMPEG, LPM_FFPROBE (okolje) = poti do orodij (privzeto Blender.app, ffmpeg najprej iz Homebrew v /opt/homebrew/bin ali /usr/local/bin, nato iz PATH)
 # Izhod: <mapa passov>/<ime .blend>_<profil>.lpack in .lanim; renderji v <mapa passov>/loop_{scout,base,core_<profil>}.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,10 +34,16 @@ BLEND="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; shift
 BP="${LPM_BLENDER_PY:-$(ls -d "$(dirname "$B")"/../Resources/*/python/bin/python3* 2>/dev/null | sort -V | tail -1)}"
 [ -x "$BP" ] || die "ni Blenderjevega Pythona (nastavi LPM_BLENDER_PY)"
 # ffmpeg in ffprobe potrebuje sele gradnja (korak 6): preveri ju zdaj, ne po urah renderiranja
-# najprej Homebrew (preizkusen z libx265), sele nato PATH
-pick_tool() { if [ -x "/opt/homebrew/bin/$1" ]; then echo "/opt/homebrew/bin/$1"; else command -v "$1" || echo "/opt/homebrew/bin/$1"; fi; }
-LPM_FFMPEG="${LPM_FFMPEG:-$(pick_tool ffmpeg)}"
-LPM_FFPROBE="${LPM_FFPROBE:-$(pick_tool ffprobe)}"
+# Poti izbere lanim_core.py (en sam vir: LPM_FFMPEG / LPM_FFPROBE, sicer Homebrew, nato PATH), da skripta
+# preveri natanko orodji, ki ju bo orodje uporabilo
+TOOLS_PY='import sys; sys.path.insert(0, sys.argv[1]); import lanim_core as C; print("LPMTOOLS", C.FFMPEG, C.FFPROBE, sep="|")'
+TOOLS=$("$BP" -I -B -c "$TOOLS_PY" "$ROOT/blender/anim" 2>/dev/null | sed -n 's/^LPMTOOLS|//p')
+if [ -z "$TOOLS" ]; then
+    "$BP" -I -B -c "$TOOLS_PY" "$ROOT/blender/anim" 2>&1 | tail -5 >&2
+    die "Blenderjev Python $BP ne nalozi blender/anim/lanim_core.py (numpy, OpenImageIO; nastavi LPM_BLENDER_PY)"
+fi
+LPM_FFMPEG="${TOOLS%%|*}"
+LPM_FFPROBE="${TOOLS#*|}"
 [ -x "$LPM_FFMPEG" ] || die "ni ffmpeg $LPM_FFMPEG (nastavi LPM_FFMPEG)"
 [ -x "$LPM_FFPROBE" ] || die "ni ffprobe $LPM_FFPROBE (nastavi LPM_FFPROBE)"
 "$LPM_FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q libx265 || die "ffmpeg $LPM_FFMPEG nima kodirnika libx265"

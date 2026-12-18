@@ -6,6 +6,8 @@ Requirements
 - macOS 10.15 or newer, Apple Silicon or Intel (the bundle is universal)
 - Resolume Arena (FFGL plugins)
 - To make your own scenes: Blender 5.x with Cycles (tested with 5.2.1)
+- For animated loops also: ffmpeg and ffprobe with the libx265 encoder
+  (for example "brew install ffmpeg")
 
 Arena loads plugins from "Documents > Resolume Arena > Extra Effects" in
 your home folder (Arena creates it on first start). If you keep plugins in
@@ -70,13 +72,26 @@ Your .lpack files and Arena compositions are not touched.
 
 Make a scene (.lpack)
 ---------------------
-A .lpack holds the light passes of one Blender scene. The three scripts in
-blender/ make it from your own saved .blend:
+A .lpack holds the light passes of one Blender scene. In Terminal, from
+the folder this file is in, with your own saved .blend:
 
-  blender/setup_passes.py    adds the light pass outputs
-  blender/verify_passes.py   checks that the passes add up to the image
-  blender/export_pack.py     packs the passes into scene.lpack
+  tools/make_pack.sh scene.blend                 static scene
+  tools/make_loop.sh scene.blend --profile 75    animated loop (optional)
 
-See README.md, "Make a scene (.lpack)", for the scene setup and the
-exact commands. MANUAL.md, "Making a light-pass bundle (.lpack)", has
-every rule and the messages the scripts and the plugin can show.
+make_pack.sh renders one frame, shows an image of the numbered lights,
+asks which lights form each strip, then checks the passes and writes
+lightpass/scene.lpack next to the .blend. make_loop.sh renders a short
+seamless loop (it asks before the long render) and writes
+lightpass/scene_75.lpack and scene_75.lanim; keep the two files together.
+Blender is expected at /Applications/Blender.app; otherwise run with
+BLENDER=/path/to/Blender in front of the command.
+
+If macOS refuses to run a script ("permission denied" or a quarantine
+warning), run this once in the folder this file is in:
+
+  chmod +x tools/*.sh blender/render/*.sh
+  xattr -dr com.apple.quarantine .
+
+See README.md, "Make a scene", for the scene setup. MANUAL.md, "Making a
+light-pass bundle (.lpack)" and "Animated loops", has every rule, the
+separate steps and the messages the scripts and the plugin can show.
