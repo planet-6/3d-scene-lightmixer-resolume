@@ -28,14 +28,14 @@ def read_header(path):
         head = fh.read(HEADER_MAX).split(b"\0")[0].decode("ascii")
     lines = head.splitlines()
     if not lines or lines[0] != "LPK1" or "end" not in lines:
-        raise RuntimeError("ni veljaven LPK1 paket: %s" % path)
+        raise RuntimeError("not a valid LPK1 pack: %s" % path)
     kv = {}
     for l in lines:
         if " " in l:
             k, v = l.split(" ", 1)
             kv.setdefault(k, v)
     if kv.get("format") != "rgb9e5":
-        raise RuntimeError("podprt je samo format rgb9e5")
+        raise RuntimeError("only the rgb9e5 format is supported")
     return lines, kv
 
 
@@ -70,12 +70,13 @@ def axis_weights(n_src, n_dst):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    # Opis za --help je angleski (izpis skript je v anglescini), docstring modula pa ostane slovenski
+    ap = argparse.ArgumentParser(description="Synthetic test .lpack at a larger resolution (e.g. 4K) made from an existing pack")
     ap.add_argument("src")
     ap.add_argument("dst")
     ap.add_argument("width", type=int)
     ap.add_argument("height", type=int)
-    ap.add_argument("--grain", type=float, default=0.01, help="relativna zrnatost (standardni odklon), 0 = brez")
+    ap.add_argument("--grain", type=float, default=0.01, help="relative grain (standard deviation), 0 = none")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
 
@@ -94,7 +95,7 @@ def main():
                           "data_offset": "data_offset %d" % HEADER_MAX}.get(k, l))
     header = ("\n".join(out_lines) + "\n").encode("ascii")
     if len(header) > HEADER_MAX:
-        raise RuntimeError("glava je predolga")
+        raise RuntimeError("header is too long")
 
     tmp = a.dst + ".tmp"
     try:
@@ -126,7 +127,7 @@ def write_layers(a, header, off, lb, nl, sw, sh, W, H, tmp):
                 img *= np.maximum(1.0 + a.grain * rng.standard_normal((H, W, 1), dtype=np.float32), 0.0)
             fout.write(pack_rgb9e5(img).tobytes())
             del img
-            print("sloj %d/%d" % (i + 1, nl), file=sys.stderr)
+            print("layer %d/%d" % (i + 1, nl), file=sys.stderr)
 
 
 main()

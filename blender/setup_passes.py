@@ -66,8 +66,8 @@ def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(prog="setup_passes.py")
     ap.add_argument("--out", default=DEFAULT_OUT,
-                    help="mapa za EXR, scene.json in .lpack (privzeto //lightpass/, relativno na .blend)")
-    ap.add_argument("--groups", help="JSON s skupinami (privzeto <ime .blend>.groups.json poleg .blend)")
+                    help="folder for the EXR, scene.json and .lpack (default //lightpass/, relative to the .blend)")
+    ap.add_argument("--groups", help="JSON with the groups (default: <blend name>.groups.json next to the .blend)")
     return ap.parse_args(argv)
 
 
@@ -75,7 +75,7 @@ class LpmStop(RuntimeError):
     """Napaka, ki jo skripta sporoci sama (sporocilo je ze jasno)."""
 
 
-def stop(errors, head="ustavljeno, nic ni spremenjeno"):
+def stop(errors, head="stopped, nothing changed"):
     """Izpise napake in ustavi skripto; v ozadju z izhodno kodo 1."""
     msg = "LPM setup: %s:\n" % head + "\n".join("  - " + e for e in errors)
     if bpy.app.background:
@@ -161,9 +161,9 @@ def check(scene, vl, groups_path):
     """Preveri, kar paket nujno potrebuje. Vrne (napake, opozorila, manjkajoce light groups)."""
     errors, warnings = [], []
     if not bpy.data.filepath:
-        errors.append("scena ni shranjena: shrani .blend (izhodna mapa je relativna nanjo)")
+        errors.append("the scene is not saved: save the .blend (the output folder is relative to it)")
     if scene.render.engine != "CYCLES":
-        errors.append("render engine je %s: light groups so samo v Cycles" % scene.render.engine)
+        errors.append("render engine is %s: light groups exist only in Cycles" % scene.render.engine)
 
     used, no_group = set(), []
     hidden = hidden_collections(scene)
@@ -176,38 +176,38 @@ def check(scene, vl, groups_path):
             no_group.append(ob.name)
     if no_group:
         listed = ", ".join(sorted(no_group)[:20]) + (" ..." if len(no_group) > 20 else "")
-        errors.append("luci ali svetleci objekti brez light group (v Areni jih ne bi bilo, Combined pa bi "
-                      "jih imel): %s. Nastavi Object Properties > Shading > Light Group" % listed)
+        errors.append("lights or emissive objects without a light group (they would be missing in Arena, but Combined "
+                      "would include them): %s. Set Object Properties > Shading > Light Group" % listed)
     world = scene.world
     if world and world.lightgroup:
         used.add(world.lightgroup)
     elif world and tree_emits(world.node_tree):
-        errors.append("svet (World) sveti, nima pa light group: World Properties > Settings > Light Group, "
-                      "ali moc ozadja 0")
+        errors.append("the World emits light but has no light group: World Properties > Settings > Light Group, "
+                      "or set the background strength to 0")
 
     existing = [lg.name for lg in vl.lightgroups]
     missing = sorted(used - set(existing))
     names = existing + missing
     if not names:
-        errors.append("ni nobene light group: vsaka luc (ali skupina luci) mora imeti svojo")
+        errors.append("no light groups: each light (or group of lights) must have its own")
     # Ime s piko Blender v view layerju tiho spremeni (objekt bi ostal brez passa), predolgo skrajsa pri passu
     bad = [n for n in names if not n.isascii() or "." in n or len(n) > MAX_NAME
            or n == "combined" or n.startswith("raw_")]
     if bad:
-        errors.append("imena light groups morajo biti ASCII, brez pike, najvec %d znakov, ne 'combined' in "
-                      "se ne zacenjati z 'raw_': %s" % (MAX_NAME, bad))
+        errors.append("light group names must be ASCII, without a dot, at most %d characters, not 'combined' and "
+                      "not starting with 'raw_': %s" % (MAX_NAME, bad))
     empty = sorted(set(existing) - used)
     if empty:
-        warnings.append("light groups brez vidne luci (temen pass): %s" % ", ".join(empty))
+        warnings.append("light groups without a visible light (dark pass): %s" % ", ".join(empty))
 
     r = scene.render
     w, h = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
     if w > MAX_SIZE or h > MAX_SIZE:
-        errors.append("resolucija %dx%d: plugin sprejme najvec %d na stranico" % (w, h, MAX_SIZE))
+        errors.append("resolution %dx%d: the plugin accepts at most %d per side" % (w, h, MAX_SIZE))
     if len(names) > MAX_LAYERS:
-        errors.append("%d light groups: plugin sprejme najvec %d passov" % (len(names), MAX_LAYERS))
+        errors.append("%d light groups: the plugin accepts at most %d passes" % (len(names), MAX_LAYERS))
     if len(names) * w * h * 4 > MAX_BYTES:
-        errors.append("%d passov pri %dx%d je %.1f GiB: plugin sprejme najvec 3 GiB"
+        errors.append("%d passes at %dx%d is %.1f GiB: the plugin accepts at most 3 GiB"
                       % (len(names), w, h, len(names) * w * h * 4 / 2**30))
 
     # Glava paketa (najvec 4096 B) je odvisna od imen light groups in skupin: preverimo pred renderjem
@@ -218,27 +218,27 @@ def check(scene, vl, groups_path):
                 data = json.load(fh)
             groups = [(str(g), len(fx)) for g, fx in data.items()]
         except (ValueError, AttributeError, TypeError) as exc:
-            errors.append("%s ni veljaven JSON {\"skupina\": [\"light group\", ...]}: %s" % (groups_path, exc))
+            errors.append("%s is not valid JSON {\"group\": [\"light group\", ...]}: %s" % (groups_path, exc))
     elif len(names) <= MAX_GROUPS:
         groups = [(n, 1) for n in names]
     else:
-        warnings.append("ni %s: verify_passes.py ga bo potreboval (vec kot %d light groups)"
+        warnings.append("%s not found: verify_passes.py will need it (more than %d light groups)"
                         % (groups_path, MAX_GROUPS))
         groups = [("x" * 32, 1)] * MAX_GROUPS     # ocena z dolgimi imeni skupin
     if groups is not None:
         size = header_bytes(w, h, names, groups)
         if size > HEADER_MAX:
-            errors.append("glava paketa bi imela %d B (najvec %d): manj ali krajsa imena light groups in skupin"
+            errors.append("the pack header would be %d B (at most %d): fewer or shorter light group and group names"
                           % (size, HEADER_MAX))
 
     if not scene.render.use_compositing and scene.compositing_node_group is not None:
-        errors.append("Post Processing > Compositing je izklopljen, scena pa ima kompozitor '%s': vklop bi "
-                      "spremenil tvoj render. Vklopi Compositing sam (in preveri kompozitor) ali odstrani "
-                      "kompozitor scene, nato pozeni znova" % scene.compositing_node_group.name)
+        errors.append("Post Processing > Compositing is off, but the scene has a compositor '%s': turning it on would "
+                      "change your render. Turn Compositing on yourself (and check the compositor) or remove "
+                      "the scene compositor, then run again" % scene.compositing_node_group.name)
 
     if scene.cycles.sample_clamp_direct > 0 or scene.cycles.sample_clamp_indirect > 0:
-        warnings.append("Clamping (Light Paths > Clamping) je vklopljen: vsota passov se lahko razlikuje "
-                        "od Combined; za natancen mesalnik nastavi 0")
+        warnings.append("Clamping (Light Paths > Clamping) is on: the pass sum may differ "
+                        "from Combined; set it to 0 for an accurate mixer")
     return errors, warnings, missing
 
 
@@ -334,7 +334,7 @@ def main():
     stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
     groups_path = args.groups or os.path.join(os.path.dirname(bpy.data.filepath), stem + ".groups.json")
     if args.groups and not os.path.exists(args.groups):
-        stop(["ni datoteke s skupinami %s" % args.groups])
+        stop(["groups file not found: %s" % args.groups])
     errors, warnings, missing = check(scene, vl, groups_path)
     if errors:
         stop(errors)
@@ -348,15 +348,15 @@ def main():
     changes = []
     for name in missing:
         if vl.lightgroups.add(name=name).name != name:     # check() to izkljuci; za vsak primer
-            stop(["Blender je light group '%s' preimenoval" % name], head="napaka")
-        changes.append("light group '%s' dodana v view layer" % name)
+            stop(["Blender renamed the light group '%s'" % name], head="error")
+        changes.append("light group '%s' added to the view layer" % name)
     if not vl.cycles.denoising_store_passes:
         vl.cycles.denoising_store_passes = True
-        changes.append("Denoising Data vklopljen (view layer, za denoise passov)")
+        changes.append("Denoising Data turned on (view layer, for denoising the passes)")
     if not scene.render.use_compositing:
         # samo ko scena kompozitorja se nima (check()): novo drevo sliko samo prepusti
         scene.render.use_compositing = True
-        changes.append("Post Processing > Compositing vklopljen (scena ni imela kompozitorja)")
+        changes.append("Post Processing > Compositing turned on (the scene had no compositor)")
 
     groups = [lg.name for lg in vl.lightgroups]
     tree = build_tree(scene, vl, groups, out_dir)
@@ -365,8 +365,8 @@ def main():
     for c in changes:
         print("LPM setup: " + c)
     for w in warnings:
-        print("LPM setup: OPOZORILO " + w)
-    print("LPM setup: %d light groups -> %s%s.exr (kompozitor '%s'), shranjeno %s"
+        print("LPM setup: WARNING " + w)
+    print("LPM setup: %d light groups -> %s%s.exr (compositor '%s'), saved %s"
           % (len(groups), out_dir, EXR_FILE, tree.name, bpy.data.filepath))
 
 
@@ -375,4 +375,4 @@ try:
 except LpmStop:
     raise
 except Exception as exc:                     # nepricakovana napaka: jasno sporocilo in koda 1
-    stop(["%s: %s" % (type(exc).__name__, exc)], head="napaka")
+    stop(["%s: %s" % (type(exc).__name__, exc)], head="error")

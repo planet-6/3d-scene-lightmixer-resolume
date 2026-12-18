@@ -51,9 +51,9 @@ def load_groups(path, available):
     layers = [n for _, ls in groups for n in ls]
     missing = [n for n in layers if n not in available]
     if missing:
-        raise SystemExit("sloji iz %s manjkajo v renderjih: %s" % (path, missing))
+        raise SystemExit("layers from %s are missing in the renders: %s" % (path, missing))
     if len(set(layers)) != len(layers):
-        raise SystemExit("sloj v vec skupinah")
+        raise SystemExit("layer in more than one group")
     return groups
 
 
@@ -71,9 +71,9 @@ def write_lpack(path, groups, dcs, W, H):
     lines.append("end")
     text = "\n".join(lines) + "\n"
     if len(layers) > 64 or len(groups) > 8 or len(layers) * lb > 3 << 30 or W > 8192 or H > 8192:
-        raise SystemExit("paket: najvec 64 slojev, 8 skupin, 3 GiB podatkov, 8192 px (kot export_pack.py)")
+        raise SystemExit("pack: at most 64 layers, 8 groups, 3 GiB of data, 8192 px (as in export_pack.py)")
     if not text.isascii() or len(text) > DATA_ALIGN:
-        raise SystemExit("glava paketa: imena skupin in slojev morajo biti ASCII, glava najvec %d B" % DATA_ALIGN)
+        raise SystemExit("pack header: group and layer names must be ASCII, header at most %d B" % DATA_ALIGN)
     text = text.encode("ascii")
     h = hashlib.sha256()
     with open(path + ".tmp", "wb") as f:
@@ -129,10 +129,10 @@ def check_work(work, a, files):
     path = os.path.join(work, "fingerprint.json")
     if os.path.exists(path):
         if json.load(open(path)) != json.loads(json.dumps(fp)):
-            raise SystemExit("--work %s vsebuje vmesne rezultate druge gradnje (drugi argumenti ali renderji): "
-                             "uporabi novo prazno mapo" % work)
+            raise SystemExit("--work %s contains intermediate results of another build (different arguments or renders): "
+                             "use a new empty folder" % work)
     elif os.listdir(work):
-        raise SystemExit("--work %s ni prazna in ni od te gradnje: uporabi novo prazno mapo" % work)
+        raise SystemExit("--work %s is not empty and not from this build: use a new empty folder" % work)
     else:
         json.dump(fp, open(path, "w"), indent=1)
 
@@ -145,14 +145,14 @@ def cmd_build(a):
     os.makedirs(work, exist_ok=True)
     out_lpack = os.path.abspath(a.out)
     if not out_lpack.endswith(".lpack"):
-        raise SystemExit("--out mora biti pot .lpack")
+        raise SystemExit("--out must be a .lpack path")
     out_lanim = out_lpack[:-len(".lpack")] + ".lanim"
     x0, y0, wf, hf = [int(v) for v in a.crop.split(",")]
     crop = (x0, y0, wf, hf)
     bf, cf, sf = LC.frames_in(a.base), LC.frames_in(a.core), LC.frames_in(a.scout)
     nf = len(cf)
     if [LC.frame_no(p) for p in sf] != [LC.frame_no(p) for p in cf[::2]]:
-        raise SystemExit("izvidnik mora imeti vsako drugo slicico jedra (0001, 0003, ...)")
+        raise SystemExit("scout must have every second core frame (0001, 0003, ...)")
     if a.band_rows <= 0:
         a.band_rows = auto_band_rows(nf, C.image_size(cf[0], LC.passes_in(cf[0])[0])[0])
     check_work(work, a, bf + cf + sf + sorted(glob.glob(os.path.join(a.base, "guides", "*.exr"))) +
@@ -162,21 +162,21 @@ def cmd_build(a):
     layers = [n for _, ls in groups for n in ls]
     W, H = C.image_size(bf[0], layers[0])
     if not (wf > 0 and hf > 0 and 0 <= x0 and 0 <= y0 and x0 + wf <= W and y0 + hf <= H):
-        raise SystemExit("--crop %s ni znotraj paketa %dx%d" % (a.crop, W, H))
+        raise SystemExit("--crop %s is not inside pack %dx%d" % (a.crop, W, H))
     cw, ch = C.image_size(cf[0], layers[0])
     if abs(cw / float(wf) - ch / float(hf)) > 1e-6 or cw > wf:
-        raise SystemExit("jedro %dx%d ne ustreza izrezu %dx%d (enako merilo v obeh smereh, najvec 100 %%)" % (cw, ch, wf, hf))
+        raise SystemExit("core %dx%d does not match crop %dx%d (same scale in both directions, at most 100 %%)" % (cw, ch, wf, hf))
     if abs(cw / float(wf) - prof["scale"]) > 0.01:
-        raise SystemExit("--profile %s pricakuje jedro pri %s %% izreza, jedro je pri %.0f %% (%dx%d za izrez %dx%d)"
+        raise SystemExit("--profile %s expects the core at %s %% of the crop, core is at %.0f %% (%dx%d for crop %dx%d)"
                          % (a.profile, a.profile, 100.0 * cw / wf, cw, ch, wf, hf))
     bands = LC.Bands(nf, a.fps)
     rep = {"profile": a.profile, "band_rows": a.band_rows, "frames": nf, "fps": a.fps, "crop": crop, "pack": [W, H], "layers": layers,
            "bands": {"k3": bands.k3, "hi": bands.hi, "noise": bands.noise}}
-    log("%s: %d slicic, %d passov, paket %dx%d, izrez %s, pas %d vrstic" % (a.profile, nf, len(layers), W, H, crop, a.band_rows))
+    log("%s: %d frames, %d passes, pack %dx%d, crop %s, band %d rows" % (a.profile, nf, len(layers), W, H, crop, a.band_rows))
     only = [n for n in a.only.split(",") if n]
     anim_only = [n for n in a.anim_passes.split(",") if n]
     if [n for n in anim_only if n not in layers]:
-        raise SystemExit("--anim-passes: %s ni pass scene" % [n for n in anim_only if n not in layers])
+        raise SystemExit("--anim-passes: %s is not a scene pass" % [n for n in anim_only if n not in layers])
 
     # 1. DC: povprecja surovih slik in en denoise na pass
     dcin = os.path.join(work, "dc_in")
@@ -184,7 +184,7 @@ def cmd_build(a):
         LC.write_dc_inputs(a.base, a.core, crop, a.profile == "100", layers, dcin, log)
     den = os.path.join(work, "dc_den")
     LC.run_denoise(a.blend, dcin, layers, den, a.limit_mb, os.path.join(work, "denoise.log"), log)
-    log("DC pripravljen, vrh %.0f MB" % C.peak_mb())
+    log("DC ready, peak %.0f MB" % C.peak_mb())
 
     # 2. sestava po passih (pasovi vrstic)
     comp = os.path.join(work, "comp")
@@ -194,7 +194,7 @@ def cmd_build(a):
         mp = os.path.join(comp, name + "_meta.json")
         full = LC.load_denoised(den, name)
         if full.shape[:2] != (H, W):
-            raise SystemExit("DC %s ima velikost %s" % (name, full.shape))
+            raise SystemExit("DC %s has size %s" % (name, full.shape))
         if anim_only and name not in anim_only:
             # pass brez animacije (--anim-passes): DC brez mehkega robnega pasu, brez ostanka
             meta = {"name": name, "static": True, "excluded": True}
@@ -212,12 +212,12 @@ def cmd_build(a):
         full[y0:y0 + hf, x0:x0 + wf] = dc2
         dcs[name] = C.q9e5(full)
         metas[name] = meta
-        log("%s: %s, vrh %.0f MB" % (name, "izkljucen (--anim-passes)" if meta.get("excluded") else "staticen" if meta["static"] else
+        log("%s: %s, peak %.0f MB" % (name, "excluded (--anim-passes)" if meta.get("excluded") else "static" if meta["static"] else
                                      "M %.3f E30 %.3f emax %.4g peak %.4g (%.0f s)" % (meta["M_frac"], meta["E30_frac"], meta["emax"], meta["peak"],
                                                                                     meta.get("seconds", 0)), C.peak_mb()))
     rep["passes"] = metas
     if only:
-        log("--only: konec po sestavi, vrh %.0f MB" % C.peak_mb())
+        log("--only: done after compose, peak %.0f MB" % C.peak_mb())
         return
 
     # 3. tesni pravokotniki in ploscice razmerja
@@ -236,20 +236,20 @@ def cmd_build(a):
     rep["ratio_skipped"] = {}                      # ime passa -> razlog: static_core ali zero_ratio
     for name in ratio_names:
         if name not in layers:
-            raise SystemExit("--ratio-passes: %s ni pass scene" % name)
+            raise SystemExit("--ratio-passes: %s is not a scene pass" % name)
         if metas[name]["static"]:
             # format .lanim dovoli razmerje samo ob vnosu jedra istega passa (LanimFile.cpp): odboj tega passa
             # zunaj izreza v paketu ne bo animiran
             rep["ratio_skipped"][name] = "static_core"
-            log("OPOZORILO %s: odboj zunaj izreza, a brez animacije v jedru: razmerje izpuscam, "
-                "odboj bo v paketu staticen (vecji izrez ali --anim-passes)" % name)
+            log("WARNING %s: reflection outside the crop but no animation in the core: skipping the ratio, "
+                "the reflection will be static in the pack (larger crop or --anim-passes)" % name)
             continue
         m = np.load(os.path.join(comp, name + "_msoft.npy"))
         V, s = LC.ratio_tile(sf, name, nf, bands, m, crop, (H, W))
         vmax = float(np.abs(V).max())
         if vmax <= 0:
             rep["ratio_skipped"][name] = "zero_ratio"
-            log("OPOZORILO %s: razmerje odboja je nicelno (vrata F-testa zaprta), izpuscam" % name)
+            log("WARNING %s: reflection ratio is zero (F-test gate closed), skipping" % name)
             continue
         Yc = np.clip(np.round(512 + 511 * V / vmax), 0, 1023).astype("<u2")
         cs = (nf, Yc.shape[1] // 2, Yc.shape[2] // 2) if sub else Yc.shape
@@ -257,16 +257,16 @@ def cmd_build(a):
         sources[(name, "ratio")] = LF.TileSource(Yc, neutral, neutral)
         for r in LF.rects_for((Yc != 512).any(axis=0)):
             entries.append({"layer": name, "kind": "ratio", "origin": [0, 0], "scale": s, "rect": list(r), "emax": vmax, "peak": 0.0})
-        log("%s: razmerje vmax %.4g" % (name, vmax))
+        log("%s: ratio vmax %.4g" % (name, vmax))
     if not entries:
-        raise SystemExit("noben pass nima gibanja: animacija ni potrebna (uporabi staticni postopek)")
+        raise SystemExit("no pass has motion: animation not needed (use the static procedure)")
     pos, Wa, Ha = LF.pack([(i, e["rect"][2], e["rect"][3]) for i, e in enumerate(entries)])
     for i, e in enumerate(entries):
         e["atlas"] = [int(pos[i][0]), int(pos[i][1])]
     rep["atlas"] = [Wa, Ha]
     rep["atlas_Mpix"] = round(Wa * Ha / 1e6, 3)
     rep["rects"] = len(entries)
-    log("atlas %dx%d (%.2f Mpix), %d pravokotnikov" % (Wa, Ha, Wa * Ha / 1e6, len(entries)))
+    log("atlas %dx%d (%.2f Mpix), %d rectangles" % (Wa, Ha, Wa * Ha / 1e6, len(entries)))
 
     # 4. kodiranje (samo I, stalen QP)
     hevc = os.path.join(work, "atlas.hevc")
@@ -276,11 +276,11 @@ def cmd_build(a):
     rep["hevc_profile_level"] = LF.hevc_profile_level(hevc)
     params, frames = LF.hevc_to_frames(open(hevc, "rb").read())
     if len(frames) != nf:
-        raise SystemExit("kodirnik je dal %d slicic namesto %d" % (len(frames), nf))
+        raise SystemExit("encoder produced %d frames instead of %d" % (len(frames), nf))
 
     # 5. paket in .lanim
     if a.pack_scale < 1:
-        raise SystemExit("--pack-scale mora biti 1 ali vec")
+        raise SystemExit("--pack-scale must be 1 or more")
     if a.pack_scale != 1:
         # testno vozilo za 4K (P6): paket N-krat vecji (DC bilinearno povecan, kot ga plugin pokaze na vecjem izhodu),
         # ostanek ostane v locljivosti renderja (merilo ploscic / N, izvor x N); pravi 4K paket pride iz 4K podloge
@@ -307,7 +307,7 @@ def cmd_build(a):
     rep["seconds"] = round(time.time() - t_start, 1)
     rep["peak_mb"] = round(C.peak_mb())
     LF.dump_json(os.path.join(work, "report.json"), rep)
-    log("konec: %.0f s, vrh %.0f MB, porocilo %s" % (rep["seconds"], rep["peak_mb"], os.path.join(work, "report.json")))
+    log("done: %.0f s, peak %.0f MB, report %s" % (rep["seconds"], rep["peak_mb"], os.path.join(work, "report.json")))
 
 
 # ---------------------------------------------------------------- preverba
@@ -320,7 +320,7 @@ def verify(lanim_path, lpack_path, work, sources=None, comp=None, metas=None):
     sha = C.sha256_range(lpack_path, info["data_offset"], info["data_bytes"])
     rep = {"lpack_binding_ok": sha == hd["lpack_sha256"] and info["width"] == hd["lpack_width"] and info["height"] == hd["lpack_height"]}
     if not rep["lpack_binding_ok"]:
-        raise SystemExit(".lanim ne pripada temu .lpack")
+        raise SystemExit(".lanim does not belong to this .lpack")
     dec_path = os.path.join(work, "atlas_dec.yuv")
     try:
         D = LF.decode_frames(lan, dec_path)
@@ -395,7 +395,7 @@ def _verify_decoded(lan, D, lpack_path, info, rep, sources, comp, metas):
     rep["static_outside_rects_max_abs"] = static_max
     rep["smooth_frac"] = round(float(smooth.mean()), 4)
     rep["edge_frac"] = round(float(edge.mean()), 4)
-    log("preverba: %s" % json.dumps(rep))
+    log("check: %s" % json.dumps(rep))
     return rep
 
 
@@ -476,7 +476,7 @@ def cmd_selftest(a):
     x = (rng.random((4096, 3)) ** 4 * 70.0).astype(np.float32)
     x[::7] = 0
     x[1::11] *= 1e-6
-    assert np.array_equal(ns["pack_rgb9e5"](x), C.pack_rgb9e5(x)), "pack_rgb9e5 ni enak export_pack.py"
+    assert np.array_equal(ns["pack_rgb9e5"](x), C.pack_rgb9e5(x)), "pack_rgb9e5 differs from export_pack.py"
     nz = np.zeros((200, 300), bool)
     nz[10:40, 10:40] = True
     nz[40:60, 40:100] = True          # se dotika prvega: mora se zdruziti
@@ -487,11 +487,11 @@ def cmd_selftest(a):
             a_, b_ = rs[i], rs[j]
             gapx = max(b_[0] - (a_[0] + a_[2]), a_[0] - (b_[0] + b_[2]))
             gapy = max(b_[1] - (a_[1] + a_[3]), a_[1] - (b_[1] + b_[3]))
-            assert max(gapx, gapy) >= 16, ("pravokotnika se dotikata", rs)
+            assert max(gapx, gapy) >= 16, ("rectangles touch", rs)
     cover = np.zeros_like(nz)
     for (x_, y_, w_, h_) in rs:
         cover[y_:y_ + h_, x_:x_ + w_] = True
-    assert (cover | ~nz).all(), "pravokotniki ne pokrijejo vsebine"
+    assert (cover | ~nz).all(), "rectangles do not cover the content"
     print("SELFTEST OK", rs)
 
 
@@ -503,18 +503,18 @@ def main():
     b.add_argument("--base", required=True)
     b.add_argument("--core", required=True)
     b.add_argument("--scout", required=True)
-    b.add_argument("--crop", required=True, help="x0,y0,sirina,visina izreza jedra v pikslih paketa")
-    b.add_argument("--blend", required=True, help="scena (nastavitve vozlisca Denoise), ne shrani se")
-    b.add_argument("--groups", required=True, help="groups.json ali scene.json (verify_passes.py)")
-    b.add_argument("--ratio-passes", default="", help="passi z odbojem zunaj jedra (npr. flag_up,flag_down)")
-    b.add_argument("--anim-passes", default="", help="samo ti passi so animirani (privzeto vsi z gibanjem)")
-    b.add_argument("--pack-scale", type=int, default=1, help="test 4K: paket N-krat vecji od renderja (DC povecan)")
+    b.add_argument("--crop", required=True, help="x0,y0,width,height of the core crop in pack pixels")
+    b.add_argument("--blend", required=True, help="scene (Denoise node settings), not saved")
+    b.add_argument("--groups", required=True, help="groups.json or scene.json (verify_passes.py)")
+    b.add_argument("--ratio-passes", default="", help="passes with a reflection outside the core (e.g. flag_up,flag_down)")
+    b.add_argument("--anim-passes", default="", help="only these passes are animated (default: all with motion)")
+    b.add_argument("--pack-scale", type=int, default=1, help="4K test: pack N times larger than the render (DC upscaled)")
     b.add_argument("--out", required=True)
     b.add_argument("--work", required=True)
     b.add_argument("--fps", type=int, default=30)
-    b.add_argument("--band-rows", type=int, default=0, help="visina pasu sestave v vrsticah jedra; 0 = samodejno po pomnilniku")
+    b.add_argument("--band-rows", type=int, default=0, help="composition band height in core rows; 0 = automatic by memory")
     b.add_argument("--limit-mb", type=int, default=5500)
-    b.add_argument("--only", default="", help="samo sestava teh passov (test pomnilnika), brez paketa")
+    b.add_argument("--only", default="", help="compose only these passes (memory test), no pack")
     c = sp.add_parser("check")
     c.add_argument("lanim")
     c.add_argument("lpack")
@@ -528,7 +528,7 @@ def main():
     cp.add_argument("--work", required=True)
     cp.add_argument("--max-mean", type=float, default=0.001)
     cp.add_argument("--max-abs", type=float, default=0.01)
-    cp.add_argument("--scale", type=int, default=1, help="izhod = paket x scale (dvoprehodna animacija)")
+    cp.add_argument("--scale", type=int, default=1, help="output = pack x scale (two-pass animation)")
     cp.add_argument("--limit-mb", type=int, default=5500)
     d = sp.add_parser("decode")
     d.add_argument("lanim")

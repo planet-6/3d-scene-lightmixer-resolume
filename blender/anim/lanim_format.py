@@ -174,7 +174,7 @@ def pack(items, gut=8, al=16, wmax_atlas=8192):
         if best is None or score < best[0]:
             best = (score, pos, Wa, Ha)
     if best is None:
-        raise SystemExit("ploscice ne gredo v atlas %d x %d: premalo gibanja v izrezu ali manjsi izrez jedra" % (wmax_atlas, wmax_atlas))
+        raise SystemExit("tiles do not fit in the %d x %d atlas: too little motion in the crop or use a smaller core crop" % (wmax_atlas, wmax_atlas))
     return best[1], best[2], best[3]
 
 
@@ -225,7 +225,7 @@ def encode_atlas(nf, frame_fn, Wa, Ha, sub, qp, out_hevc, fps):
     except (BrokenPipeError, OSError):
         pass                                     # ffmpeg je koncal prezgodaj: koda spodaj
     if p.wait():
-        raise SystemExit("ffmpeg/x265 kodiranje ni uspelo (koda %d)" % p.returncode)
+        raise SystemExit("ffmpeg/x265 encoding failed (code %d)" % p.returncode)
 
 
 def split_annexb(data):
@@ -261,23 +261,23 @@ def hevc_to_frames(data):
         t = nal_type(nal)
         if t in (32, 33, 34):
             if t in params and params[t] != nal:
-                raise SystemExit("tok ima vec razlicnih parametrov (NAL %d)" % t)
+                raise SystemExit("stream has several different parameter sets (NAL %d)" % t)
             params[t] = nal
         elif t < 32:
             if t not in (19, 20, 21):
-                raise SystemExit("slicica ni I (IDR/CRA), NAL tip %d: kodirnik ni nastavljen na samo I" % t)
+                raise SystemExit("frame is not I (IDR/CRA), NAL type %d: encoder is not set to intra-only" % t)
             first = (nal[2] >> 7) & 1
             if first:
                 if cur is not None:
                     frames.append(b"".join(cur))
                 cur = []
             if cur is None:
-                raise SystemExit("tok se ne zacne s prvo rezino slicice")
+                raise SystemExit("stream does not start with the first slice of a frame")
             cur.append(struct.pack(">I", len(nal)) + nal)
     if cur:
         frames.append(b"".join(cur))
     if set(params) != {32, 33, 34}:
-        raise SystemExit("v toku manjkajo VPS/SPS/PPS")
+        raise SystemExit("VPS/SPS/PPS missing in the stream")
     return [params[32], params[33], params[34]], frames
 
 
@@ -290,21 +290,21 @@ def check_limits(head, entries, nf):
     """Meje bralnika v pluginu; napaka je jasno sporocilo namesto datoteke, ki jo plugin zavrne."""
     W, H = head["atlas"]
     if not (16 <= W <= MAX_ATLAS and 16 <= H <= MAX_ATLAS) or W % 2 or H % 2:
-        raise SystemExit("atlas %dx%d je zunaj meja plugina (16 do %d, sodo)" % (W, H, MAX_ATLAS))
+        raise SystemExit("atlas %dx%d is outside the plugin limits (16 to %d, even)" % (W, H, MAX_ATLAS))
     if not 3 <= nf <= MAX_FRAMES:
-        raise SystemExit("%d slicic (najmanj 3, najvec %d)" % (nf, MAX_FRAMES))
+        raise SystemExit("%d frames (minimum 3, maximum %d)" % (nf, MAX_FRAMES))
     if not 1 <= len(entries) <= MAX_ENTRIES:
-        raise SystemExit("%d pravokotnikov (najvec %d): manj animiranih passov ali manjsi izrez" % (len(entries), MAX_ENTRIES))
+        raise SystemExit("%d rectangles (maximum %d): fewer animated passes or a smaller crop" % (len(entries), MAX_ENTRIES))
     per = {}
     for e in entries:
         k = (e["layer"], e["kind"])
         per[k] = per.get(k, 0) + 1
         if per[k] > MAX_RECTS_PER_LAYER:
-            raise SystemExit("pass %s ima vec kot %d pravokotnikov" % (e["layer"], MAX_RECTS_PER_LAYER))
+            raise SystemExit("pass %s has more than %d rectangles" % (e["layer"], MAX_RECTS_PER_LAYER))
         if not e["layer"].isascii() or "\n" in e["layer"]:
-            raise SystemExit("ime sloja %r ni ASCII" % e["layer"])
+            raise SystemExit("layer name %r is not ASCII" % e["layer"])
     if not 1 <= head["lpack_layers"] <= 64:
-        raise SystemExit("paket ima %d slojev (najvec 64)" % head["lpack_layers"])
+        raise SystemExit("pack has %d layers (maximum 64)" % head["lpack_layers"])
 
 
 def write_lanim(path, head, entries, params, frames):
@@ -313,7 +313,7 @@ def write_lanim(path, head, entries, params, frames):
     pbytes = b"".join(struct.pack("<I", len(p)) + p for p in params)
     nf = len(frames)
     if nf != head["frames"]:
-        raise SystemExit("stevilo slicic %d ni %d" % (nf, head["frames"]))
+        raise SystemExit("frame count %d is not %d" % (nf, head["frames"]))
     check_limits(head, entries, nf)
     for hb in range(ALIGN, MAX_HEADER + 1, ALIGN):
         po = hb
@@ -343,9 +343,9 @@ def write_lanim(path, head, entries, params, frames):
         if len(text) <= hb:
             break
     else:
-        raise SystemExit("glava .lanim je predolga")
+        raise SystemExit(".lanim header is too long")
     if total > MAX_FILE:
-        raise SystemExit(".lanim bi imel %.0f MB (najvec %d): krajsi loop ali manj animiranih passov" % (total / 1e6, MAX_FILE >> 20))
+        raise SystemExit(".lanim would be %.0f MB (maximum %d): use a shorter loop or fewer animated passes" % (total / 1e6, MAX_FILE >> 20))
     text = text.replace(b"header_sha256 " + ZERO_SHA.encode(), b"header_sha256 " + hashlib.sha256(text).hexdigest().encode())
     with open(path + ".tmp", "wb") as f:
         f.write(text + b"\0" * (hb - len(text)))
@@ -359,14 +359,14 @@ def read_lanim(path):
     raw = open(path, "rb").read()
     end = raw.find(b"\nend\n")
     if not raw.startswith(MAGIC.encode() + b"\n") or end < 0:
-        raise ValueError("ni LANIM1 ali glava brez end")
+        raise ValueError("not LANIM1 or header without end")
     text = raw[:end + 5]
     i = text.find(b"\nheader_sha256 ")
     if i < 0:
-        raise ValueError("glava brez header_sha256")
+        raise ValueError("header without header_sha256")
     want = text[i + 15:i + 79].decode("ascii")
     if hashlib.sha256(text[:i + 15] + ZERO_SHA.encode() + text[i + 79:]).hexdigest() != want:
-        raise ValueError("header_sha256 se ne ujema (glava je pokvarjena)")
+        raise ValueError("header_sha256 does not match (header is corrupt)")
     hd = {}
     entries = []
     for line in raw[:end].decode("ascii").split("\n")[1:]:
@@ -385,10 +385,10 @@ def read_lanim(path):
     hd["dead_zone"] = float(hd["dead_zone"])
     hd["atlas"] = [int(x) for x in hd["atlas"].split()]
     if hd["version"] != VERSION or hd["file_bytes"] != len(raw) or hd["entries"] != len(entries):
-        raise ValueError("verzija, velikost ali stevilo vnosov se ne ujema")
+        raise ValueError("version, size or entry count does not match")
     body = raw[hd["header_bytes"]:]
     if hashlib.sha256(body).hexdigest() != hd["body_sha256"]:
-        raise ValueError("body_sha256 se ne ujema")
+        raise ValueError("body_sha256 does not match")
     params, o = [], hd["params_offset"]
     for _ in range(3):
         n = struct.unpack_from("<I", raw, o)[0]
@@ -424,7 +424,7 @@ def decode_frames(lan, out_path):
         p = subprocess.run([C.FFMPEG, "-nostdin", "-loglevel", "error", "-f", "hevc", "-i", "-", "-f", "rawvideo", "-pix_fmt", pix, "-"],
                            input=stream, stdout=f)
     if p.returncode:
-        raise SystemExit("ffmpeg dekodiranje .lanim ni uspelo")
+        raise SystemExit("ffmpeg decoding of .lanim failed")
     return atlas_view(out_path, hd["atlas"][0], hd["atlas"][1], sub, hd["frames"])
 
 
@@ -433,7 +433,7 @@ def atlas_view(path, W, H, sub, n):
     per = W * H + 2 * cw * ch
     mm = np.memmap(path, "<u2", "r")
     if mm.size != n * per:
-        raise SystemExit("dekodiranih vrednosti %d, pricakovano %d (%d slicic)" % (mm.size, n * per, n))
+        raise SystemExit("decoded %d values, expected %d (%d frames)" % (mm.size, n * per, n))
     mm = mm.reshape(n, per)
     return (mm[:, :W * H].reshape(n, H, W), mm[:, W * H:W * H + cw * ch].reshape(n, ch, cw),
             mm[:, W * H + cw * ch:].reshape(n, ch, cw))

@@ -27,7 +27,7 @@ import lanim_core as C
 def frames_in(d):
     f = sorted(glob.glob(os.path.join(d, "lightpasses_*.exr")))
     if not f:
-        raise SystemExit("v %s ni slicic lightpasses_*.exr" % d)
+        raise SystemExit("no lightpasses_*.exr frames in %s" % d)
     return f
 
 
@@ -71,15 +71,15 @@ def write_dc_inputs(base_dir, core_dir, crop, use_core, passes, out_dir, log):
     for kind in ("albedo", "normal"):
         bg = sorted(glob.glob(os.path.join(base_dir, "guides", "guides_*_%s.exr" % kind)))
         if len(bg) != len(bf):
-            raise SystemExit("%s/guides: %d vodil %s za %d slicic podlage (render z KEEP_GUIDES)" % (base_dir, len(bg), kind, len(bf)))
+            raise SystemExit("%s/guides: %d %s guides for %d base frames (render with KEEP_GUIDES)" % (base_dir, len(bg), kind, len(bf)))
         full = _mean(bg)
         if use_core:
             cg = sorted(glob.glob(os.path.join(core_dir, "guides", "guides_*_%s.exr" % kind)))
             if len(cg) != len(cf):
-                raise SystemExit("%s/guides: %d vodil %s za %d slicic jedra" % (core_dir, len(cg), kind, len(cf)))
+                raise SystemExit("%s/guides: %d %s guides for %d core frames" % (core_dir, len(cg), kind, len(cf)))
             core = _mean(cg)
             if core.shape[:2] != (hf, wf):
-                raise SystemExit("vodila jedra %s niso velikosti izreza %dx%d" % (core.shape[:2], wf, hf))
+                raise SystemExit("core guides %s do not match the crop size %dx%d" % (core.shape[:2], wf, hf))
             full[ys, xs] += mc * (core - full[ys, xs])
         C.write_rgb(os.path.join(out_dir, "guide_%s.exr" % kind), full)
     for name in passes:
@@ -107,7 +107,7 @@ def run_denoise(blend, in_dir, passes, out_dir, limit_mb, log_path, log, group=7
         cmd = [C.BLENDER, "-b", blend, "--python-exit-code", "1", "--python", script, "-f", "1", "--", alb, nrm, od] + ins
         code, top = C.run_guarded(cmd, limit_mb, log_path)
         if code != 0:
-            raise SystemExit("denoise ni uspel (koda %d, vrh %.0f MB), dnevnik %s" % (code, top, log_path))
+            raise SystemExit("denoise failed (code %d, peak %.0f MB), log %s" % (code, top, log_path))
         json.dump({"passes": names, "peak_mb": round(top)}, open(os.path.join(od, "done.json"), "w"))
         log("denoise %s: vrh %.0f MB" % (",".join(names), top))
 
@@ -118,14 +118,14 @@ def load_denoised(out_dir, name):
             if "mean_" + name in C.part_index(p):
                 inp_layer = "mean_" + name
                 return _read_any_part(p, inp_layer)
-    raise SystemExit("ni denoise DC za %s v %s" % (name, out_dir))
+    raise SystemExit("no denoise DC for %s in %s" % (name, out_dir))
 
 
 def _read_any_part(path, part):
     import OpenImageIO as oiio
     inp = oiio.ImageInput.open(path)
     if inp is None:
-        raise IOError("ne morem odpreti %s: %s" % (path, oiio.geterror()))
+        raise IOError("cannot open %s: %s" % (path, oiio.geterror()))
     k = C.part_index(path)[part]
     sp = inp.spec(k, 0)
     px = np.asarray(inp.read_image(k, 0, 0, 3, "float"), np.float32).reshape(sp.height, sp.width, 3)
@@ -156,7 +156,7 @@ class Bands:
         self.dof_scout_noise = 2 * sn - (1 if n % 2 == 0 and self.scout_noise[1] == n // 2 else 0)
         if not (1 <= self.k3 < self.hi[0] < self.hi[1] <= self.noise[0] <= self.noise[1]) or \
                 not (self.k3 < self.scout_noise[0] <= self.scout_noise[1]):
-            raise SystemExit("loop s %d slicicami pri %d fps je prekratek za harmonski model" % (nf, fps))
+            raise SystemExit("loop of %d frames at %d fps is too short for the harmonic model" % (nf, fps))
 
 
 def _noise_s2(P, bands, k_med):
@@ -175,7 +175,7 @@ def block_mask(core_files, name, B, bands, log=None):
         d = C.read_rgb(p, name).mean(axis=2)
         h, w = d.shape
         if h % B or w % B:
-            raise SystemExit("jedro %dx%d ni deljivo z blokom %d" % (w, h, B))
+            raise SystemExit("core %dx%d is not divisible by block %d" % (w, h, B))
         b = d.reshape(h // B, B, w // B, B).mean(axis=(1, 3))
         if xb is None:
             xb = np.zeros((len(core_files),) + b.shape, np.float64)
@@ -210,7 +210,7 @@ def compose_pass(name, core_files, dc_crop, profile, bands, work, band_rows=256,
     HF, WF = dc_crop.shape[:2]
     sc = h / float(HF)
     if abs(w / float(WF) - sc) > 1e-6:
-        raise SystemExit("jedro %dx%d nima enakega merila v obeh smereh kot izrez %dx%d" % (w, h, WF, HF))
+        raise SystemExit("core %dx%d does not have the same scale in both directions as crop %dx%d" % (w, h, WF, HF))
     B = int(round(8 * sc))
     dil = lambda x: max(1, int(round(x * sc)))
     meta = {"name": name, "sc": sc, "h": h, "w": w, "B": B, "profile": profile}
@@ -331,7 +331,7 @@ def scout_ratio(scout_files, name, nf, bands):
     x = np.stack([C.read_rgb(p, name) for p in scout_files]).mean(axis=3)
     n = x.shape[0]
     if 2 * n != nf:
-        raise SystemExit("izvidnik ima %d faz, jedro %d slicic (pricakovano polovica)" % (n, nf))
+        raise SystemExit("scout has %d phases, core has %d frames (half expected)" % (n, nf))
     X = np.fft.rfft(x, axis=0)
     k3 = bands.k3
     kn = bands.scout_noise                                            # sum 4..7 Hz (glej Bands)
@@ -367,7 +367,7 @@ def ratio_tile(scout_files, name, nf, bands, m_core, crop, pack_hw):
     hs, ws = rho.shape[1:]
     f = W // ws
     if ws * f != W or hs * f != H:
-        raise SystemExit("izvidnik %dx%d ni celo merilo paketa %dx%d" % (ws, hs, W, H))
+        raise SystemExit("scout %dx%d is not an integer scale of pack %dx%d" % (ws, hs, W, H))
     mf = np.zeros((H, W), np.float32)
     if m_core is not None:
         mf[y0:y0 + hf, x0:x0 + wf] = C.resize(m_core, hf, wf, "bil")

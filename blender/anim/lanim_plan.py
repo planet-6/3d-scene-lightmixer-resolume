@@ -86,14 +86,14 @@ def plan(scout_dir, fps):
     cd_max = max(float((cd * m).max()) for cd, m, _ in per.values())
     if cd_max < WEAK:
         return {"frames": nf, "pack": [W, H], "crop": None, "ratio_passes": [], "cd_max": round(cd_max, 2),
-                "reason": "ni vidnega gibanja (najvec %.2f kode): animacija ni potrebna" % cd_max}, per
+                "reason": "no visible motion (max %.2f codes): animation not needed" % cd_max}, per
     strong_thr = max(1.0, min(4.0, 0.25 * cd_max))
     strong = np.zeros_like(next(iter(per.values()))[1])
     for cd, m, _ in per.values():
         strong |= m & (cd > strong_thr)
     if not strong.any():
         return {"frames": nf, "pack": [W, H], "crop": None, "ratio_passes": [], "cd_max": round(cd_max, 2),
-                "reason": "gibanje je pod %.1f kode (najvec %.2f): animacija ni potrebna" % (strong_thr, cd_max)}, per
+                "reason": "motion is below %.1f codes (max %.2f): animation not needed" % (strong_thr, cd_max)}, per
     ys, xs = np.nonzero(strong)
     x0, x1 = span(xs.min() * f, (xs.max() + 1) * f, W)
     y0, y1 = span(ys.min() * f, (ys.max() + 1) * f, H)
@@ -141,15 +141,15 @@ def preview(path, result, per):
     a = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
     out = oiio.ImageOutput.create(path)
     if out is None or not out.open(path, oiio.ImageSpec(a.shape[1], a.shape[0], 3, "uint8")) or not out.write_image(a) or not out.close():
-        raise SystemExit("ne morem zapisati %s: %s" % (path, oiio.geterror()))
+        raise SystemExit("cannot write %s: %s" % (path, oiio.geterror()))
 
 
 def main():
     ap = argparse.ArgumentParser(prog="lanim_plan.py")
     ap.add_argument("scout")
     ap.add_argument("--fps", type=int, default=30)
-    ap.add_argument("--json", help="zapise nacrt v JSON")
-    ap.add_argument("--image", help="slika nacrta (PNG)")
+    ap.add_argument("--json", help="write the plan to JSON")
+    ap.add_argument("--image", help="plan image (PNG)")
     a = ap.parse_args()
     result, per = plan(a.scout, a.fps)
     if a.image:

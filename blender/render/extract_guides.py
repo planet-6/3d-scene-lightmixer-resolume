@@ -24,7 +24,7 @@ while inp.seek_subimage(k, 0):
     k += 1
 inp.close()
 if len(found) != 2:
-    sys.exit("v %s ni vodil, najdeno: %s" % (src, list(found)))
+    sys.exit("no guides in %s, found: %s" % (src, list(found)))
 for key, name in (("Denoising Albedo", "albedo"), ("Denoising Normal", "normal")):
     px, sp = found[key]
     path = "%s_%s.exr" % (dst, name)
@@ -33,6 +33,6 @@ for key, name in (("Denoising Albedo", "albedo"), ("Denoising Normal", "normal")
     spec = oiio.ImageSpec(px.shape[1], px.shape[0], 3, "float")
     spec.attribute("compression", "zip")
     if not out.open(tmp, spec) or not out.write_image(px) or not out.close():
-        sys.exit("ne morem zapisati %s: %s" % (path, oiio.geterror()))
+        sys.exit("cannot write %s: %s" % (path, oiio.geterror()))
     os.replace(tmp, path)
 print("GUIDES", dst, px.shape)

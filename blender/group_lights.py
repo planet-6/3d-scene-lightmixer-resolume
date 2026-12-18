@@ -75,7 +75,7 @@ class LpmStop(RuntimeError):
 
 def stop(msg):
     """Izpise napako in ustavi skripto; v ozadju z izhodno kodo 1."""
-    msg = "LPM groups: ustavljeno: " + msg
+    msg = "LPM groups: stopped: " + msg
     if bpy.app.background:
         print(msg)
         sys.exit(1)
@@ -85,12 +85,12 @@ def stop(msg):
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(prog="group_lights.py")
-    ap.add_argument("--frame", type=int, help="renderirani frame (privzeto trenutni frame scene)")
-    ap.add_argument("--exr", help="EXR (privzeto DIR/lightpasses_<frame>.exr)")
-    ap.add_argument("--groups", help="datoteka s skupinami (privzeto <ime .blend>.groups.json poleg .blend)")
-    ap.add_argument("--set", dest="spec", help='skupine brez vprasanja, npr. "Walls: 1-4 8-5; Ceiling: 9 10"')
-    ap.add_argument("--sheet-only", action="store_true", help="samo slika luci in predlog")
-    ap.add_argument("--no-open", action="store_true", help="slike luci ne odpre v Preview")
+    ap.add_argument("--frame", type=int, help="rendered frame (default: the scene's current frame)")
+    ap.add_argument("--exr", help="EXR (default: DIR/lightpasses_<frame>.exr)")
+    ap.add_argument("--groups", help="groups file (default: <blend name>.groups.json next to the .blend)")
+    ap.add_argument("--set", dest="spec", help='groups without asking, e.g. "Walls: 1-4 8-5; Ceiling: 9 10"')
+    ap.add_argument("--sheet-only", action="store_true", help="only the lights image and the proposal")
+    ap.add_argument("--no-open", action="store_true", help="do not open the lights image in Preview")
     return ap.parse_args(argv)
 
 
@@ -99,7 +99,7 @@ def pass_dir():
     tree = bpy.context.scene.compositing_node_group
     node = tree.nodes.get(EXR_NODE) if tree else None
     if node is None:
-        stop("v kompozitorju ni vozlisca %s: najprej pozeni setup_passes.py (ali podaj --exr)" % EXR_NODE)
+        stop("no %s node in the compositor: run setup_passes.py first (or pass --exr)" % EXR_NODE)
     return bpy.path.abspath(node.directory)
 
 
@@ -112,7 +112,7 @@ def read_small(path, f):
     """Vse luci (denoisane plasti) pomanjsane za faktor f (povprecje f x f). Vrne (imena, {ime: slika})."""
     inp = oiio.ImageInput.open(path)
     if inp is None:
-        stop("ne morem odpreti %s: %s" % (path, oiio.geterror()))
+        stop("cannot open %s: %s" % (path, oiio.geterror()))
     index, i = {}, 0
     while inp.seek_subimage(i, 0):
         index[inp.spec().get_string_attribute("name")] = i
@@ -120,7 +120,7 @@ def read_small(path, f):
     names = sorted((n for n in index if not n.startswith("raw_") and n != "combined"), key=natural_key)
     if not names:
         inp.close()
-        stop("%s nima plasti light groups: pozeni setup_passes.py in renderiraj znova" % path)
+        stop("%s has no light group layers: run setup_passes.py and render again" % path)
     spec = inp.spec(0, 0)
     w, h, y_org = spec.width, spec.height, spec.y
     hs, ws = h // f, w // f
@@ -129,7 +129,7 @@ def read_small(path, f):
     for n in names:
         if (inp.spec(index[n], 0).width, inp.spec(index[n], 0).height) != (w, h):
             inp.close()
-            stop("plast %s ima drugo resolucijo kot ostale" % n)
+            stop("layer %s has a different resolution than the others" % n)
         img = np.zeros((hs, ws, 3), np.float32)
         for y0 in range(0, hs * f, rows):
             y1 = min(hs * f, y0 + rows)
@@ -137,7 +137,7 @@ def read_small(path, f):
             px = inp.read_scanlines(index[n], 0, y_org + y0, y_org + y1, 0, 0, 3, "float")
             if px is None:
                 inp.close()
-                stop("branje %s (%s) ni uspelo: %s" % (path, n, oiio.geterror()))
+                stop("reading %s (%s) failed: %s" % (path, n, oiio.geterror()))
             a = np.nan_to_num(np.asarray(px, np.float32).reshape(y1 - y0, w, 3)[:, :ws * f], nan=0.0, posinf=0.0, neginf=0.0)
             img[y0 // f:y1 // f] = a.reshape((y1 - y0) // f, f, ws, f, 3).mean(axis=(1, 3))
         out[n] = np.maximum(img, 0.0)
@@ -266,7 +266,7 @@ def write_png(path, img):
     spec = oiio.ImageSpec(a.shape[1], a.shape[0], 3, "uint8")
     out = oiio.ImageOutput.create(path)
     if out is None or not out.open(path, spec) or not out.write_image(a) or not out.close():
-        stop("ne morem zapisati %s: %s" % (path, oiio.geterror()))
+        stop("cannot write %s: %s" % (path, oiio.geterror()))
 
 
 def lights_sheet(names, imgs, path):
@@ -303,7 +303,7 @@ def lights_sheet(names, imgs, path):
         sheet[y:y + th, x:x + tw] = display(resize(imgs[nme], th, tw))
         sheet[y:y + th, x:x + 1] = 0.0
         sheet[y:y + 1, x:x + tw] = 0.0
-        draw_text(sheet, "%d %s%s" % (k + 1, nme, "" if spots[k] else " (TEMNA)"), x + 3 * ts, y + 3 * ts, ts)
+        draw_text(sheet, "%d %s%s" % (k + 1, nme, "" if spots[k] else " (DARK)"), x + 3 * ts, y + 3 * ts, ts)
     write_png(path, sheet)
     return total, spots
 
@@ -352,31 +352,31 @@ def check_groups(groups, fixtures, size=None):
     problems = []
     listed = [f for _, fx in groups for f in fx]
     if not groups:
-        problems.append("ni nobene skupine")
+        problems.append("no groups")
     if len(groups) > MAX_GROUPS:
-        problems.append("%d skupin (najvec %d)" % (len(groups), MAX_GROUPS))
+        problems.append("%d groups (at most %d)" % (len(groups), MAX_GROUPS))
     bad = [g for g, _ in groups if not g.strip() or not g.isascii() or any(c in g for c in ":;\n\"")]
     if bad:
-        problems.append("imena skupin morajo biti ASCII, neprazna, brez : ; in narekovajev: %s" % bad)
+        problems.append("group names must be ASCII, non-empty, without : ; and quotes: %s" % bad)
     names = [g for g, _ in groups]
     if len(set(names)) != len(names):
-        problems.append("ista imena skupin: %s" % sorted({g for g in names if names.count(g) > 1}))
+        problems.append("duplicate group names: %s" % sorted({g for g in names if names.count(g) > 1}))
     if any(not fx for _, fx in groups):
-        problems.append("prazne skupine: %s" % [g for g, fx in groups if not fx])
+        problems.append("empty groups: %s" % [g for g, fx in groups if not fx])
     dup = sorted({f for f in listed if listed.count(f) > 1}, key=natural_key)
     if dup:
-        problems.append("v vec skupinah ali dvakrat: %s" % dup)
+        problems.append("in more than one group or listed twice: %s" % dup)
     missing = sorted(set(fixtures) - set(listed), key=natural_key)
     if missing:
-        problems.append("luci brez skupine (v Areni jih ne bi bilo): %s" % ", ".join(
+        problems.append("lights without a group (they would be missing in Arena): %s" % ", ".join(
             "%d %s" % (fixtures.index(f) + 1, f) for f in missing))
     unknown = sorted(set(listed) - set(fixtures))
     if unknown:
-        problems.append("ni v EXR: %s" % unknown)
+        problems.append("not in the EXR: %s" % unknown)
     if size and not problems:
         hb = header_bytes(size[0], size[1], [f for _, fx in groups for f in fx], groups)
         if hb > HEADER_MAX:
-            problems.append("glava paketa bi imela %d B (najvec %d): krajsa imena skupin" % (hb, HEADER_MAX))
+            problems.append("the pack header would be %d B (at most %d): use shorter group names" % (hb, HEADER_MAX))
     return problems
 
 
@@ -389,7 +389,7 @@ def parse_spec(text, fixtures, size=None):
         if not line:
             continue
         if ":" not in line:
-            errs.append('manjka ":" v "%s" (oblika: Ime: 1-4 8-5)' % line)
+            errs.append('missing ":" in "%s" (format: Name: 1-4 8-5)' % line)
             continue
         name, rest = line.split(":", 1)
         items = []
@@ -401,13 +401,13 @@ def parse_spec(text, fixtures, size=None):
                 a = int(m.group(1))
                 b = int(m.group(2)) if m.group(2) else a
                 if not (1 <= a <= len(fixtures) and 1 <= b <= len(fixtures)):
-                    errs.append("ni luci %s (luci so 1 do %d)" % (tok, len(fixtures)))
+                    errs.append("no light %s (lights are 1 to %d)" % (tok, len(fixtures)))
                     continue
                 items += [fixtures[k - 1] for k in (range(a, b + 1) if a <= b else range(a, b - 1, -1))]
             elif tok in fixtures:
                 items.append(tok)
             else:
-                errs.append('ne poznam "%s" (stevilka, razpon ali ime luci)' % tok)
+                errs.append('unknown "%s" (number, range or light name)' % tok)
         groups.append((name.strip(), items))
     return groups, errs + check_groups(groups, fixtures, size)
 
@@ -466,16 +466,16 @@ def load_existing(path, fixtures, size=None):
         with open(path) as fh:
             data = json.load(fh)
     except (OSError, ValueError) as exc:
-        print("LPM groups: %s ne morem prebrati (%s), predlagam po imenih" % (path, exc))
+        print("LPM groups: cannot read %s (%s), proposing by name" % (path, exc))
         return None
     if not isinstance(data, dict) or not all(isinstance(g, str) and isinstance(fx, list) and all(isinstance(f, str) for f in fx)
                                              for g, fx in data.items()):
-        print("LPM groups: %s ni oblike {\"skupina\": [\"luc\", ...]}, predlagam po imenih" % path)
+        print("LPM groups: %s is not of the form {\"group\": [\"light\", ...]}, proposing by name" % path)
         return None
     groups = [(g, list(fx)) for g, fx in data.items()]
     problems = check_groups(groups, fixtures, size)
     if problems:
-        print("LPM groups: %s ne ustreza temu renderju (%s), predlagam po imenih" % (path, "; ".join(problems)))
+        print("LPM groups: %s does not match this render (%s), proposing by name" % (path, "; ".join(problems)))
         return None
     return groups
 
@@ -490,16 +490,16 @@ def ask(prompt):
     try:
         return input(prompt)
     except EOFError:
-        stop('ni vnosa (skripta ne tece v terminalu): podaj skupine z --set "Ime: 1-4 8-5; ..."')
+        stop('no input (the script is not running in a terminal): pass the groups with --set "Name: 1-4 8-5; ..."')
 
 
 def main():
     args = parse_args()
     if not bpy.data.filepath:
-        stop("odpri .blend (shranjeno)")
+        stop("open a saved .blend")
     stem = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
     if args.exr and args.frame is not None:
-        stop("--frame in --exr skupaj nimata smisla: --exr ze doloci sliko")
+        stop("--frame and --exr cannot be combined: --exr already selects the image")
     if args.exr:
         exr = os.path.abspath(args.exr)
         out_dir = os.path.dirname(exr)
@@ -508,20 +508,20 @@ def main():
         frame = bpy.context.scene.frame_current if args.frame is None else args.frame
         exr = os.path.join(out_dir, EXR_FILE % frame)
     if not os.path.exists(exr):
-        stop("ni %s (renderiraj frame ali podaj --frame N / --exr)" % exr)
+        stop("%s not found (render the frame or pass --frame N / --exr)" % exr)
     groups_path = os.path.abspath(args.groups) if args.groups else os.path.join(os.path.dirname(bpy.data.filepath), stem + ".groups.json")
 
     inp = oiio.ImageInput.open(exr)
     if inp is None:
-        stop("ne morem odpreti %s: %s" % (exr, oiio.geterror()))
+        stop("cannot open %s: %s" % (exr, oiio.geterror()))
     w, h = inp.spec().width, inp.spec().height
     inp.close()
     f = max(1, min(int(math.ceil(max(w, h) / float(OVERVIEW))), w, h))   # pri skrajnem razmerju stranic vsaj 1 px
     fixtures, imgs = read_small(exr, f)
     sheet_path = os.path.join(out_dir, stem + "_lights.png")
     total, spots = lights_sheet(fixtures, imgs, sheet_path)
-    print("LPM groups: slika luci %s" % sheet_path)
-    print("Luci (%d):" % len(fixtures))
+    print("LPM groups: lights image %s" % sheet_path)
+    print("Lights (%d):" % len(fixtures))
     width = max(len(n) for n in fixtures) + 6
     cols = max(1, 96 // width)
     for i in range(0, len(fixtures), cols):
@@ -531,12 +531,12 @@ def main():
     proposal = existing or suggest(fixtures, (w, h))
     dark = [fixtures[k] for k, p in enumerate(spots) if p is None]
     if dark:
-        print("LPM groups: opozorilo: temne luci (v renderju ne svetijo): %s" % ", ".join(dark))
+        print("LPM groups: warning: dark lights (they do not light up in the render): %s" % ", ".join(dark))
     if proposal:
-        print("Predlog (%s):" % ("obstojeca " + os.path.basename(groups_path) if existing else "po imenih"))
+        print("Proposal (%s):" % ("existing " + os.path.basename(groups_path) if existing else "by name"))
         show_groups(proposal, fixtures)
     else:
-        print("Predloga ni (vec kot %d razlicnih imen): vpisi skupine." % MAX_GROUPS)
+        print("No proposal (more than %d distinct names): enter the groups." % MAX_GROUPS)
     if args.sheet_only:
         return
 
@@ -546,13 +546,13 @@ def main():
             stop("; ".join(errs))
     else:
         if not sys.stdin.isatty():
-            stop('ni terminala za vprasanje: podaj skupine z --set "Ime: 1-4 8-5; ..." (ali --sheet-only)')
+            stop('no terminal for the question: pass the groups with --set "Name: 1-4 8-5; ..." (or --sheet-only)')
         if sys.platform == "darwin" and not args.no_open:
             subprocess.run(["open", sheet_path], check=False)
         while True:
-            print('\nVpisi skupine, ena na vrstico ("Ime: 1-4 8-5"; vrstni red = chase), prazna vrstica = konec.')
+            print('\nEnter the groups, one per line ("Name: 1-4 8-5"; order = chase), empty line = end.')
             if proposal:
-                print("Samo Enter = sprejmi predlog.")
+                print("Just Enter = accept the proposal.")
             lines = []
             while True:
                 line = ask("> " if not lines else "  ")
@@ -566,11 +566,11 @@ def main():
             else:
                 groups, errs = parse_spec("\n".join(lines), fixtures, (w, h))
             if errs:
-                print("Napake:\n  " + "\n  ".join(errs))
+                print("Errors:\n  " + "\n  ".join(errs))
                 continue
-            print("Skupine:")
+            print("Groups:")
             show_groups(groups, fixtures)
-            if ask("Zapisem? [Enter = da, n = znova] ").strip().lower() not in ("n", "ne", "no"):
+            if ask("Save? [Enter = yes, n = again] ").strip().lower() not in ("n", "ne", "no"):
                 break
 
     gpath = os.path.join(out_dir, stem + "_groups.png")
@@ -580,12 +580,12 @@ def main():
         json.dump(dict(groups), fh, indent=2)
         fh.write("\n")
     os.replace(tmp, groups_path)
-    print("LPM groups: %d skupin -> %s" % (len(groups), groups_path))
-    print("LPM groups: slika skupin %s" % gpath)
+    print("LPM groups: %d groups -> %s" % (len(groups), groups_path))
+    print("LPM groups: groups image %s" % gpath)
     if os.path.exists(os.path.join(out_dir, "scene.json")):
-        print("LPM groups: %s ima se stare skupine: pozeni verify_passes.py, preden izvozis paket"
+        print("LPM groups: %s still has the old groups: run verify_passes.py before exporting the pack"
               % os.path.join(out_dir, "scene.json"))
-    print("Naprej: verify_passes.py (korak 3) in export_pack.py (korak 4).")
+    print("Next: verify_passes.py (step 3) and export_pack.py (step 4).")
 
 
 try:

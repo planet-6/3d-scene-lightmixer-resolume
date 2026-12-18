@@ -102,7 +102,7 @@ def prores(path, frames16, fps, loops=3):
     except (BrokenPipeError, OSError):
         pass                                     # ffmpeg je koncal prezgodaj: koda spodaj
     if p.wait():
-        raise SystemExit("ffmpeg ProRes ni uspel (koda %d)" % p.returncode)
+        raise SystemExit("ffmpeg ProRes failed (code %d)" % p.returncode)
 
 
 def to16(a, g):
