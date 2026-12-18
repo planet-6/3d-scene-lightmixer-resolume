@@ -126,24 +126,17 @@ tools/install_plugin.sh     # build, ad-hoc sign, copy into the dev folder ~/Doc
 
 `install_plugin.sh` installs into the developer folder `~/Documents/Resolume/Extra Effects`, not Arena's default `~/Documents/Resolume Arena/Extra Effects`: add it once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Restart Arena after installing. Requirements: Xcode command line tools and CMake 3.20 or newer. In an existing clone without the SDK, run `git submodule update --init ffgl/sdk`.
 
-- `tools/perf_check.sh` runs the full test and performance gate (see [Testing](#testing)).
-- `tools/make_release.sh v4.2.0` needs a clean, committed tree (or `--allow-dirty`) and the loop test packs in `renders/flag_loop/anim/` (or `--allow-no-anim`) and builds a release from scratch in `build-release/` (universal, ad-hoc signed, verified, tested with `perf_check.sh` unless `--skip-tests`) and writes the zip (with `Install.command` and `INSTALL.txt` from `tools/release/`), `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.2.0/`. The version must match `project(... VERSION)` in `ffgl/LightPassMixer/CMakeLists.txt`; notes come from `tools/release/<version>.md`.
 
 ### Repository layout
 
 | Path | Content |
 |---|---|
 | `ffgl/LightPassMixer/` | the plugin (C++, OpenGL 4.1) and its detailed README |
-| `ffgl/harness/` | headless FFGL host used by the tests and benchmarks |
 | `ffgl/sdk/` | FFGL SDK (git submodule) |
 | `blender/` | scene scripts: setup, light groups, verify, export |
 | `blender/render/` | memory-safe render loop (one Blender process per frame) and its helpers |
 | `blender/anim/` | animated loop tools: plan, build and check `.lanim` |
-| `tools/` | `make_pack.sh`, `make_loop.sh`, perf gate, install and release scripts, accuracy check, pack tools |
-| `tools/test_scene/` | demo "temple" scene used only by the tests |
+| `tools/` | `make_pack.sh`, `make_loop.sh`, `install_plugin.sh`; `release/` holds the installer for the release zip |
 
 Renders, `.blend` files and `.lpack` / `.lanim` packs are not in git.
 
-### Testing
-
-`tools/perf_check.sh` builds the plugin and runs the whole gate: unit tests, the frozen parameter layout, image accuracy against the Blender reference, GL state validation, leak tests, animated loop tests (only when their test packs are in `renders/flag_loop/anim/`, which is not in git) and benchmarks against `tools/perf_budget.json`. On a fresh clone, run `tools/test_scene/make_test_pack.sh` once to render the test pack. `LPM_BUILD=<dir> tools/perf_check.sh` tests another build directory (the release script uses it for `build-release/`).

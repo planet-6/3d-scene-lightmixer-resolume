@@ -10,9 +10,9 @@
 //
 // Postavitev parametrov je od v4 ZAMRZNJENA: samo dodajanje na konec ali v rezervna mesta;
 // imena, tipi, skupine in privzete vrednosti se ne spreminjajo (Arena jih shrani po indeksu;
-// preveri tools/params_v4.txt).
+// tabela je v tools/params_v4.txt, lokalno orodje za razvoj, ni v gitu).
 //
-// Pravila za hitrost (preverja tools/perf_lint.py):
+// Pravila za hitrost (preverja tools/perf_lint.py, lokalno orodje za razvoj, ni v gitu):
 //  - v vrocih odsekih (PERF-HOT-BEGIN/END) ni alokacij, branja GL stanja, logiranja, I/O ali zaklepanja;
 //  - vrednosti parametrov so std::atomic<float> (setterje Arena klice iz MIDI/OSC niti);
 //  - passi so ena 2D array tekstura RGB9E5, deljena med vsemi instancami iste scene;

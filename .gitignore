@@ -1,6 +1,6 @@
-# V repozitoriju je samo, kar potrebuje plugin: izvorna koda, harness, SDK, orodja in hooki,
-# skripte blender/*.py (dokumentirana pot do .lpack), testna scena tools/test_scene/ in dokumentacija
-# (ffgl/LightPassMixer/README.md).
+# V repozitoriju je samo, kar potrebuje uporabnik: izvorna koda plugina, SDK, skripte blender/ (pot do
+# .lpack in .lanim), tools/make_pack.sh, make_loop.sh, install_plugin.sh, namestitev za zip izdaje
+# (tools/release/) in dokumentacija. Orodja za razvoj (testi, perf gate, izdaja) so samo lokalno.
 # Uporabniski material (Blender scene, renderji, paketi) ostane samo na disku.
 
 # build in zacasni rezultati (build-release/ in dist/ naredi tools/make_release.sh)
@@ -25,6 +25,17 @@ lightpass/
 *.lpack
 *.lpack.tmp
 *.exr
+
+# orodja za razvoj: testni host, perf gate, testna scena, skripta za izdajo in zapiski izdaj
+# (samo lokalno; opis v lokalnem docs/dev_tools.md, ki tudi ni v gitu)
+ffgl/harness/
+tools/perf_*
+tools/params_v4.txt
+tools/compare_render.py
+tools/upscale_pack.py
+tools/test_scene/
+tools/make_release.sh
+tools/release/v*.md
 
 # zapiski za nacrtovanje (niso dokumentacija plugina)
 /PLAN.md

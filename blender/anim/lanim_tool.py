@@ -421,7 +421,7 @@ def srgb_encode(c):
 
 
 def cmd_compare_plugin(a):
-    """Slicice, ki jih je izrisal plugin (lpm_harness animframes: RGBA16F, vrstice od spodaj), proti formuli orodja
+    """Slicice, ki jih je izrisal plugin (lpm_harness animframes, lokalno orodje za razvoj, ni v gitu: RGBA16F, vrstice od spodaj), proti formuli orodja
     na slicicah, dekodiranih z ffmpeg (vse luci bele, Clip, brez ditherja). Meje kot test plugina (perf_budget.json)."""
     C.start_guard(a.limit_mb)
     lan = LF.read_lanim(a.lanim)

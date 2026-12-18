@@ -140,7 +140,6 @@ A scene can move (a waving flag, a moving reflection) while every light stays li
 
   A second run continues where it stopped: rendered frames are skipped. Each render folder keeps a stamp (frame range, resolution, render settings, crop); if it does not match, the script stops. After you change the scene itself (animation, lights, materials), run with `--fresh`, which deletes this profile's loop renders and plan first. Without a terminal, `--yes` and an existing `<scene>.groups.json` (or `--groups`) let it run unattended. Measured on the test scene (1080 x 1920, 13 passes, 5 s at 30 fps, profile 75): 68 min GPU, 8.4 GB of renders, 10 MB `.lanim`, about 10 min to build.
 - What the script does by hand: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; 75 % or 100 %, matching the profile), with the denoise guides kept. Then `blender/anim/lanim_tool.py build --profile 75` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`; it stops if the core resolution does not match the profile. `lanim_tool.py check` verifies a pair. Typical size: profile 75 ~2 MB, profile 100 ~6.4 MB per loop second.
-- Tests: `lpm_harness lanim` (reader accepts good and rejects damaged files), `loopplayer` (cadence, codes, memory, faults), `hashlooks` (bit-identity of the static path), `animframes` with `lanim_tool.py compare-plugin` (accuracy against the tool's formula).
 
 ## .lpack format (v1)
 
@@ -149,7 +148,7 @@ A scene can move (a waving flag, a moving reflection) while every light stays li
 - Upload needs no CPU conversion.
 - The maximum error is about 0.2 % of the pixel's brightest channel.
 
-## Parameters (v4, frozen layout, see `tools/params_v4.txt`)
+## Parameters (v4, frozen layout)
 
 The console model (grandMA3 phasers / MagicQ FX). Groups are playbacks, and the FX are few, shared and assigned to groups with toggles.
 
@@ -171,7 +170,7 @@ UI rules:
 - Toggles stay toggles (one APC pad with LED each), not merged option lists.
 - Value text is formatted by the plugin (`100%`, `360 deg`, `+0.5 EV`, `0.30 s`, `Off`, RGB channels 0-255), ASCII only.
 
-Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|group|visibility`):
+Freeze rules (checked by the maintainer's local test tools, which are not in this repository):
 - Existing rows never change; new parameters go at the end (the `Output` block is last, so new global settings land there).
 - Each block has hidden **spare slots** (`FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`; the top block's spares became `Scene Fade` in v4.1 and `Loop` in v4.2, so clips saved with v4.1.x load `Loop` as off). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
 - v3 replaced the v2 layout (grouped by group) and v4 added the RGB colours (12. 12. 2026), both before any show used them. Compositions saved with an older layout load with wrong values; re-create the clip.
@@ -250,7 +249,7 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
   - Not in the black frames at the start of a banded first load (no lit pass on the GPU yet): they would otherwise allocate the cache (4 bytes per output pixel) depending on disk timing, even for a look that never stands still.
 - Loading: a worker thread reads the passes with `pread` (1 MB chunks) into alternating buffers, and the GL thread uploads them (freed when the scene is on the GPU).
   - A band is a whole pass up to 8 MB (720p and 1080p: one pass per frame, two buffers, as before), else a strip of rows of at most 8 MB (4K: a quarter pass). Banded scenes use four buffers (32 MB) and upload bands until ~4 ms of the frame are spent (an 8 MB band costs ~1.5-2 ms, so usually two per frame). The budget is per scene: several clips loading the same scene share it. A 14-pass 4K scene (56 bands) takes ~30 frames, so the load time still scales with the frame rate: ~0.5 s at 60 fps, ~1 s at 30 fps, ~3 s at 10 fps.
-  - Why not whole 4K passes: Apple's GL driver sends a large `glTexSubImage3D` (33 MB) through its own staging pool, which stays allocated. With bands a 4K scene uses ~120 MB less memory after loading and at the peak of a scene switch at 60 fps (lpm_harness `loadbench`, 13. 12. 2026: 479 instead of 602 MB, 917 instead of 1040 MB), ~180-320 MB less with fast frames (`bench`), and the read buffers shrink from 2 x 33 MB to 4 x 8 MB. Whole passes loaded a 14-pass 4K scene in 15 frames (0.25 s at 60 fps), bands take ~30.
+  - Why not whole 4K passes: Apple's GL driver sends a large `glTexSubImage3D` (33 MB) through its own staging pool, which stays allocated. With bands a 4K scene uses ~120 MB less memory after loading and at the peak of a scene switch at 60 fps (measured 13. 12. 2026: 479 instead of 602 MB, 917 instead of 1040 MB), ~180-320 MB less with fast frames, and the read buffers shrink from 2 x 33 MB to 4 x 8 MB. Whole passes loaded a 14-pass 4K scene in 15 frames (0.25 s at 60 fps), bands take ~30.
   - Only banded scenes (more than 8 MiB per pass, e.g. 1920x1200, 2048x1080 or 4K) bind their texture late and use the warm binding below (with a separate copy shader); with passes up to 8 MiB (1080p and below) the texture is bound from the first frame and the GL calls are exactly as before.
   - Apple's GL on Metal creates the GPU texture only at the first draw that uses it, and then copies every band uploaded so far (a 4K scene: 20-60 ms if that is the first frame of a new scene). So the scene that is loading is bound, unsampled, to texture unit 1 from its first band on (`warmTex`), and the one-time creation (~13-20 ms at 4K, as with whole passes) happens during loading, not at the switch. Not covered: a scene that finishes loading during a running Scene Fade (unit 1 then holds the old scene).
   - No mmap: a disk error or a file that shrinks during loading (unplugged drive, dropped network share) becomes a load error ("read error", the current scene stays) instead of a SIGBUS that would kill Arena.
@@ -259,46 +258,13 @@ Freeze rules (checked by `perf_check`, columns `index|name|type|default|min|max|
 - Two-pass mixing for packs much smaller than the composition (13. 12. 2026):
   - One pass reads every lit pass in every output pixel. When the composition has more than 4x the pixels of the pack and `lit passes x (comp pixels - pack pixels) >= 44 x pack pixels`, the plugin first sums the lit passes at pack resolution (`texelFetch`, one fragment per texel) into an RGBA32F texture, then upscales that sum once with the same linear filter and coordinates and applies tonemap, sRGB and dither as before. A 720p pack in a 4K comp uses it from 6 lit passes on; 720p in 1080p or 1440p and 1080p in 4K never use it.
   - Threshold from alternating A/B blocks (one pass vs two passes in the same build): the gain is ~0.0084 ms per lit pass and million pixels of difference, the extra pass costs ~0.23 ms with a 720p pack and ~0.63 ms with a 1080p pack, so the break-even is ~36; 44 leaves margin for measurement noise. At 4x or less there was no gain.
-  - Gain against v4.1 (HEAD 997123f, 8 alternating rounds, harness dynamic look): 720p pack in a 4K comp 1.78 to 0.90 ms per frame with 1 instance, 3.58 to 1.83 ms with 2 instances.
+  - Gain against v4.1 (HEAD 997123f, 8 alternating rounds, dynamic look): 720p pack in a 4K comp 1.78 to 0.90 ms per frame with 1 instance, 3.58 to 1.83 ms with 2 instances.
   - Image: linear filtering is linear, so only rounding differs. 8-bit output against v4.1, 30 frames (FX, colour FX, still look): 0.41 % of the pixels differ by 1 step, max 1, mean 0.0014 steps. An RGBA16F texture would be 0.1-0.3 ms faster but changes 1.6 % of the pixels, so RGBA32F is used. Below the threshold the image is bit-identical to v4.1.
   - Memory: 16 bytes per pack pixel (14 MB for 720p, 32 MB for 1080p), allocated at the first two-pass draw and freed as soon as the scene or the comp size no longer qualifies, or after 2 s without a two-pass draw (still look, few lit passes) while the clip keeps rendering. The check runs only when the clip renders: a clip that stops rendering (not triggered, layer bypassed) keeps its reference until it renders again or is deleted, so a shared texture stays while any such clip holds it. Instances in the same GL context share one texture (pass 1 rewrites it and pass 2 reads it right away; only within one context are GL commands ordered, and FBOs are per context).
   - Not used during a Scene Fade between packs of different size, or when the host's GL state would change pass 1 (blend, logic op, scissor on, or a colour mask): then one pass as before. These are read with five GL state queries (draw FBO and viewport for the return of pass 2, colour mask, blend, scissor, logic op), only on frames where two-pass would otherwise run; all other frames make the same GL calls as v4.1. No `glGetError`, and the size of the host's attachment is not needed.
   - A `glClear` before the output pass (to skip loading the old target contents on the tile GPU) was tried and removed: no measurable gain on the M3 Pro at 1080p or 4K (within +-0.01 ms, also in a standalone full-screen test), for ~2-5 us of CPU per frame in state queries.
-- Hot code between `// PERF-HOT-BEGIN` and `// PERF-HOT-END` has no allocation, GL queries, logging, I/O or locks.
-  - `tools/perf_lint.py` enforces this.
+- Hot code between `// PERF-HOT-BEGIN` and `// PERF-HOT-END` has no allocation, GL queries, logging, I/O or locks (checked by a local lint, not in this repository).
   - The only GL state queries outside loading are in `HostStateAllowsTwoPass` (above), outside the hot sections.
-
-## Testing
-
-- `tools/perf_check.sh` runs the full gate in ~10 s:
-  - lint and build without warnings;
-  - phaser, colour and clock unit tests;
-  - the frozen parameter table (`tools/params_v4.txt`, names of at most 16 characters, groups, default visibility);
-  - the Arena UI check in `scenarios` (display names after scene load, hidden slots, Color A/B by palette, value text) and colour checks (All Color 100 % equals group colours, A-B gives exactly Color A);
-  - image accuracy against the EXR reference (direct path, cached path, and a colour + dimmer test);
-  - a GL-state check with the FFGL_DEBUG bundle;
-  - leak tests (reload and lifecycle);
-  - two-pass mixing (`twopass`): off at comp = pack size; on with a 720p pack in a 4K comp (direct and cached, within 1 step of 8 bits of one pass), with an offset, smaller host viewport (pixels outside stay) and during a Scene Fade; shared by 2 instances; off when the host enables blend, scissor or a colour mask (image = one pass) and with a single lit pass; its texture is freed after 2 s without use and with the instances. It runs again with the Debug bundle (GL state validated after every call) without the host-state cases, which trip the SDK's asserts;
-  - benchmarks at 720p and 1080p, and with 2 instances.
-- Every test of the main path also checks that it really ran: no `ProcessOpenGL` failed, the plugin logged no fallback (cache allocation, shader, load, groups, clock free-run), the render run's clock followed the host phase, and each benchmark's output is not black and changes in every frame (dynamic) or in none (static), so a timing cannot be a cached copy or an empty frame.
-- The test pack is the temple fixture in `tools/test_scene/`, not part of the user workflow:
-  - `build_temple.py` builds the scene: 6 LED tube columns, a statue spot, 2 window spots with sky, 4 ceiling battens, haze and the world; 14 light groups; Cycles at 1280x720. Its strips are in `temple.groups.json`.
-  - `tools/test_scene/make_test_pack.sh [DIR] [--res WxH] [--samples N]` runs the builder and the four steps above. It writes `temple.blend`, the EXR, `scene.json` and `temple.lpack` to `DIR` (default `renders/passes`, which overwrites the pack there).
-  - `perf_check.sh` needs `renders/passes/temple.lpack` and the EXR named in `renders/passes/scene.json`, at 1280x720. On a fresh clone, run the script once.
-  - `--res 160x90 --samples 4` into a scratch folder checks the whole Blender path in a few seconds.
-- Limits are in `tools/perf_budget.json`. The report is written to `.perf/report.json`.
-- **How performance is measured** (robust to other apps using the GPU or CPU):
-  - **GPU:** `frame_ratio` is the plugin frame time divided by a full-screen copy pass (the "floor").
-    - Both are timed in alternating blocks of 100 frames with `glFinish`.
-    - Both alternate between two render targets, otherwise the tile GPU drops overdrawn passes.
-    - Absolute ms and per-draw timer queries are informative only. They move 2-5x when Chrome or WindowServer load the GPU.
-  - **CPU:**
-    - `fx_cpu_us_64_fixtures` is the plugin logic for 64 fixtures without GL. It is deterministic, about 4-5 µs.
-    - `thread_cpu_ms_p50` is the thread CPU time per frame (plugin + Apple GL driver, about 0.06 ms), measured in a paced loop so that driver back-pressure does not count.
-- `ffgl/harness/lpm_harness.mm` is a headless FFGL host (CGL, OpenGL 4.1 Core) that loads the bundle through `plugMain`, as Arena does.
-  - `lpm_harness twopass <bundle> <lpack> [lpackB|-] [nohoststate]` (lpackB: the same pack under another path, for the Scene Fade case) checks two-pass mixing through the test hooks `LpmTestSetTwoPass` (auto / never / always) and `LpmTestTwoPassCounters` (two-pass draws, bytes of two-pass textures).
-  - `lpm_harness loadbench <bundle> <packA> <packB> [W H dynamic fps]` paces frames at 60 fps (like Arena) or the given fps, finishes every frame with `glFinish` and reports the longest frame of the first load and of a scene switch, plus the memory footprint. `bench` also reports `load_fp_peak_mb`.
-  - Large test packs: `tools/upscale_pack.py` scales a pack up (e.g. 720p to a synthetic 3840x2160 pack, bilinear plus slight grain) with Blender's Python, which has numpy.
 
 ## Build and install
 
@@ -310,5 +276,3 @@ tools/install_plugin.sh     # universal arm64 + x86_64, ad-hoc signed, into ~/Do
 
 - `install_plugin.sh` builds the `LightPassMixer` target in the existing build directory (configure it once with the `cmake -S` line), signs `Planet6 LightPassMixer.bundle`, replaces any older copy in `~/Documents/Resolume/Extra Effects` and prints its architectures. That is a developer folder: Arena's default is `~/Documents/Resolume Arena/Extra Effects`, so add this one once in Arena > Preferences > Video > FreeFrame (FFGL) Plugin Directories. Users install the release zip with its `Install.command`.
 - Restart Arena after installing; it reads plugins at startup.
-- `tools/perf_check.sh` builds into the same directory (also the Debug bundle and `lpm_harness`); it needs the pack from "Making a light-pass bundle".
-- `tools/make_release.sh v4.2.0 [--skip-tests] [--allow-dirty] [--allow-no-anim]` builds a release from scratch in `build-release/` (this build directory stays untouched), signs and verifies it, runs `perf_check.sh` on it (`LPM_BUILD`; it stops if the animated loop tests were skipped for lack of test packs, unless `--allow-no-anim`), checks the scene tools it packs (syntax, the paths they use, that `make_pack.sh` and `make_loop.sh` start from the package folder, and that the `blender/anim` modules import) and writes the zip for GitHub Releases, `SHA256SUMS` and `RELEASE_NOTES.md` to `dist/v4.2.0/`. The zip holds the bundle, `Install.command`, the scene tools (`blender/`, `blender/render/`, `blender/anim/`, `tools/make_pack.sh`, `tools/make_loop.sh`), `INSTALL.txt`, `README.md` and this manual as `MANUAL.md`.

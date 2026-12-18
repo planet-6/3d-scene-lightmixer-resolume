@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "")
 # Razlicica plugina: en vir za Info.plist (CFBundleShortVersionString, CFBundleVersion) in za
-# tools/make_release.sh, ki preveri, da se ujema z oznako izdaje.
+# skripto za izdajo (tools/make_release.sh, lokalno orodje za razvoj, ni v gitu), ki preveri, da se ujema z oznako izdaje.
 project(LightPassMixer VERSION 4.2.1 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -47,6 +47,10 @@ add_custom_command(TARGET LightPassMixer POST_BUILD
   COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:LightPassMixer>"
   VERBATIM)
 
+# Testni host in Debug bundle sta orodji za razvoj; harness ni v gitu, zato ju zgradimo samo,
+# ce je na disku (svez klon zgradi samo plugin).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../harness/lpm_harness.mm")
+
 # Testni host: nalozi bundle prek plugMain v nevidnem OpenGL 4.1 kontekstu,
 # preveri sliko in meri cas GPU/CPU ter pomnilnik.
 add_executable(lpm_harness ../harness/lpm_harness.mm src/BeatClock.cpp src/LanimFile.cpp src/LpackFile.cpp src/LoopPlayer.cpp)
@@ -83,3 +87,7 @@ set_target_properties(LightPassMixerDebug PROPERTIES
 add_custom_command(TARGET LightPassMixerDebug POST_BUILD
   COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:LightPassMixerDebug>"
   VERBATIM)
+
+else()
+  message(STATUS "ffgl/harness/lpm_harness.mm not found: building the plugin only (no lpm_harness, no Debug bundle)")
+endif()

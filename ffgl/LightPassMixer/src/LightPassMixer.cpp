@@ -412,7 +412,7 @@ static bool TwoPassPays( long long outPx, long long packPx, int lit )
 	return outPx > packPx * kTwoPassRatio && (long long)lit * ( outPx - packPx ) >= packPx * kTwoPassWork;
 }
 
-// Samo za test (lpm_harness, prek dlsym), Arena tega ne klice: dvoprehodno -1 = samodejno (prag),
+// Samo za test (lpm_harness, lokalno orodje za razvoj, ni v gitu; prek dlsym), Arena tega ne klice: dvoprehodno -1 = samodejno (prag),
 // 0 = nikoli, 1 = vedno, ko je kompozicija vecja od paketa. Stevca (samo GL nit): izrisi, ki so sli
 // dvoprehodno, in VRAM vseh vmesnih tekstur.
 static std::atomic< int > g_testTwoPass{ -1 };
