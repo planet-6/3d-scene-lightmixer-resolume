@@ -6,7 +6,7 @@ t = s.compositing_node_group
 exr = t.nodes["LPM_EXR"]
 keep = set(os.environ["KEEP"].split(","))
 unknown = keep - {i.name for i in exr.file_output_items}
-assert not unknown, "neznani izhodi: %s" % unknown
+assert not unknown, "unknown outputs: %s" % unknown
 for name in [i.name for i in exr.file_output_items if i.name not in keep]:
     sock = exr.inputs[name]
     src = sock.links[0].from_node if sock.is_linked else None

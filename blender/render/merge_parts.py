@@ -22,7 +22,7 @@ for p in sys.argv[3:]:
     inp.close()
 missing = [n for n in order if n not in where]
 if missing:
-    sys.exit("manjkajo deli: %s" % missing)
+    sys.exit("missing parts: %s" % missing)
 
 specs = []
 for n in order:
@@ -36,7 +36,7 @@ for n in order:
 tmp = os.path.join(os.path.dirname(out_path), "tmp_" + os.path.basename(out_path))
 out = oiio.ImageOutput.create(tmp)
 if not out.open(tmp, specs):
-    sys.exit("ne morem odpreti izhoda: " + oiio.geterror())
+    sys.exit("cannot open output: " + oiio.geterror())
 for i, n in enumerate(order):
     p, k = where[n]
     inp = oiio.ImageInput.open(p)
@@ -44,9 +44,9 @@ for i, n in enumerate(order):
     px = inp.read_image(k, 0, 0, sp.nchannels, "half")
     inp.close()
     if i > 0 and not out.open(tmp, specs[i], "AppendSubimage"):
-        sys.exit("append napaka: " + out.geterror())
+        sys.exit("append error: " + out.geterror())
     if not out.write_image(np.ascontiguousarray(px)):
-        sys.exit("write napaka: " + out.geterror())
+        sys.exit("write error: " + out.geterror())
 out.close()
 
 # kontrola: vsak del enak viru
@@ -58,7 +58,7 @@ for i, n in enumerate(order):
     src.close()
     b = chk.read_image(i, 0, 0, chk.spec(i, 0).nchannels, "half")
     if chk.spec(i, 0).get_string_attribute("name") != n or not np.array_equal(a, b):
-        sys.exit("kontrola ni uspela za del %s" % n)
+        sys.exit("check failed for part %s" % n)
 chk.close()
 os.replace(tmp, out_path)
 print("MERGED", len(order), "parts ->", out_path)

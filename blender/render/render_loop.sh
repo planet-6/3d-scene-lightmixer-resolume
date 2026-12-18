@@ -21,13 +21,13 @@ set -u
 BLEND="$1"; OUTDIR="$2"; FIRST="$3"; LAST="$4"; LIMIT_MB="${5:-6144}"
 B="${BLENDER:-/Applications/Blender.app/Contents/MacOS/Blender}"
 BP="${LPM_BLENDER_PY:-$(ls -d "$(dirname "$B")"/../Resources/*/python/bin/python3* 2>/dev/null | sort -V | tail -1)}"
-[ -x "$B" ] || { echo "ni Blenderja $B (nastavi BLENDER)"; exit 1; }
-[ -x "$BP" ] || { echo "ni Blenderjevega Pythona (nastavi LPM_BLENDER_PY)"; exit 1; }
+[ -x "$B" ] || { echo "Blender not found: $B (set BLENDER)"; exit 1; }
+[ -x "$BP" ] || { echo "Blender Python not found (set LPM_BLENDER_PY)"; exit 1; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${LPM_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/lpm_render.XXXXXX")}"; LOGS="$WORK/logs"
 BATCH="${BATCH:-7}"
 ORDER=$("$B" -b "$BLEND" --python-expr 'import bpy; print("ORDER", ",".join(i.name for i in bpy.context.scene.compositing_node_group.nodes["LPM_EXR"].file_output_items))' 2>/dev/null | sed -n "s/^ORDER //p")
-[ -n "$ORDER" ] || { echo "v $BLEND ni vozlisca LPM_EXR (najprej setup_passes.py)"; exit 1; }
+[ -n "$ORDER" ] || { echo "$BLEND has no LPM_EXR node (run setup_passes.py first)"; exit 1; }
 mkdir -p "$WORK" "$LOGS" "$OUTDIR"
 
 to_mb() {
@@ -52,7 +52,7 @@ guarded() {
         [ "$mb" -gt "$peak" ] 2>/dev/null && peak=$mb
         if [ "$mb" -gt "$LIMIT_MB" ] 2>/dev/null; then
             kill "$pid"; wait "$pid" 2>/dev/null
-            echo "  $tag USTAVLJENO pri ${mb} MB (meja $LIMIT_MB)"; return 3
+            echo "  $tag STOPPED at ${mb} MB (limit $LIMIT_MB)"; return 3
         fi
         sleep 1
     done
@@ -71,7 +71,7 @@ for f in $(seq "$FIRST" "$LAST"); do
     CYCLES_METAL_GROW_PERCENT=0 guarded render "$LOGS/r_$F4.log" "$B" -b --python-exit-code 1 "$BLEND" \
         --python-expr "import bpy; cp=bpy.context.preferences.addons['cycles'].preferences; cp.get_devices(); [setattr(d, 'use', d.type != 'CPU') for d in cp.devices]; s=bpy.context.scene; s.cycles.device='GPU'; s.cycles.use_auto_tile=True; s.cycles.tile_size=512; s.render.use_compositing=False; fm=s.render.image_settings; fm.media_type='MULTI_LAYER_IMAGE'; fm.file_format='OPEN_EXR_MULTILAYER'; fm.color_depth='32'; fm.exr_codec='ZIP'; s.render.filepath='$WORK/rr_'" \
         --python-expr "${EXTRA_PY:-pass}" -f "$f" || exit 1
-    [ -f "$rr" ] || { echo "  ni $rr"; exit 1; }
+    [ -f "$rr" ] || { echo "  missing $rr"; exit 1; }
     parts=()
     for ((i = 0; i < ${#NAMES[@]}; i += BATCH)); do
         k=$((i / BATCH))
@@ -89,4 +89,4 @@ for f in $(seq "$FIRST" "$LAST"); do
     rm -rf "$rr" "$WORK"/b*_"$F4"
     echo "  done $(( $(date +%s) - t0 ))s"
 done
-echo "DONE (vmesne datoteke in dnevniki: $WORK)"
+echo "DONE (temporary files and logs: $WORK)"

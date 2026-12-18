@@ -63,7 +63,7 @@ class LpmStop(RuntimeError):
 
 def stop(msg):
     """Izpise napako in ustavi skripto; v ozadju z izhodno kodo 1."""
-    msg = "LPM export: ustavljeno: " + msg
+    msg = "LPM export: stopped: " + msg
     if bpy.app.background:
         print(msg)
         sys.exit(1)
@@ -73,19 +73,19 @@ def stop(msg):
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(prog="export_pack.py")
-    ap.add_argument("--dir", help="mapa s scene.json in EXR (privzeto izhodna mapa odprte .blend)")
-    ap.add_argument("--out", help="pot paketa (privzeto <mapa>/<ime>.lpack)")
+    ap.add_argument("--dir", help="folder with scene.json and the EXR (default: the output folder of the open .blend)")
+    ap.add_argument("--out", help="pack path (default: <folder>/<name>.lpack)")
     return ap.parse_args(argv)
 
 
 def pass_dir():
     """Izhodna mapa iz vozlisca LPM_EXR odprte scene."""
     if not bpy.data.filepath:
-        stop("odpri .blend, na kateri je tekel setup_passes.py, ali podaj --dir MAPA")
+        stop("open the .blend that setup_passes.py ran on, or pass --dir FOLDER")
     tree = bpy.context.scene.compositing_node_group
     node = tree.nodes.get(EXR_NODE) if tree else None
     if node is None:
-        stop("v kompozitorju ni vozlisca %s: najprej pozeni setup_passes.py" % EXR_NODE)
+        stop("no %s node in the compositor: run setup_passes.py first" % EXR_NODE)
     return bpy.path.abspath(node.directory)
 
 
@@ -120,7 +120,7 @@ def main():
     src_dir = os.path.abspath(args.dir) if args.dir else pass_dir()
     scene_path = os.path.join(src_dir, "scene.json")
     if not os.path.exists(scene_path):
-        stop("ni %s: najprej pozeni verify_passes.py" % scene_path)
+        stop("%s not found: run verify_passes.py first" % scene_path)
     with open(scene_path) as fh:
         scene = json.load(fh)
     exr_path = os.path.join(src_dir, scene["exr"])
@@ -139,22 +139,22 @@ def main():
         i += 1
     missing = [n for n in layer_ids if n not in index]
     if missing:
-        stop("v EXR manjkajo plasti: %s" % missing)
+        stop("layers missing in the EXR: %s" % missing)
     inp.seek_subimage(index[layer_ids[0]], 0)
     w, h, y_org = inp.spec().width, inp.spec().height, inp.spec().y
     layer_bytes = w * h * 4
 
     problems = []
     if w > MAX_SIZE or h > MAX_SIZE:
-        problems.append("resolucija %dx%d (najvec %d)" % (w, h, MAX_SIZE))
+        problems.append("resolution %dx%d (at most %d)" % (w, h, MAX_SIZE))
     if len(layer_ids) > MAX_LAYERS:
-        problems.append("%d passov (najvec %d)" % (len(layer_ids), MAX_LAYERS))
+        problems.append("%d passes (at most %d)" % (len(layer_ids), MAX_LAYERS))
     if len(set(layer_ids)) != len(layer_ids):
-        problems.append("pass v vec skupinah")
+        problems.append("a pass is in more than one group")
     if len(groups) > MAX_GROUPS:
-        problems.append("%d skupin (najvec %d)" % (len(groups), MAX_GROUPS))
+        problems.append("%d groups (at most %d)" % (len(groups), MAX_GROUPS))
     if len(layer_ids) * layer_bytes > MAX_BYTES:
-        problems.append("%.1f GiB passov (najvec 3 GiB)" % (len(layer_ids) * layer_bytes / 2**30))
+        problems.append("%.1f GiB of passes (at most 3 GiB)" % (len(layer_ids) * layer_bytes / 2**30))
 
     lines = ["LPK1", "width %d" % w, "height %d" % h, "format rgb9e5",
              "data_offset %d" % DATA_ALIGN, "layer_bytes %d" % layer_bytes,
@@ -169,9 +169,9 @@ def main():
     lines.append("end")
     text = "\n".join(lines) + "\n"
     if not text.isascii():
-        problems.append("imena skupin in light groups morajo biti ASCII")
+        problems.append("group and light group names must be ASCII")
     elif len(text) > DATA_ALIGN:
-        problems.append("glava je predolga (%d B, najvec %d): manj ali krajsa imena" % (len(text), DATA_ALIGN))
+        problems.append("header too long (%d B, at most %d): fewer or shorter names" % (len(text), DATA_ALIGN))
     if problems:
         stop("; ".join(problems))
     header = text.encode("ascii")
@@ -186,7 +186,7 @@ def main():
             idx = index[n]
             inp.seek_subimage(idx, 0)
             if (inp.spec().width, inp.spec().height) != (w, h):
-                stop("plast %s ima drugo resolucijo" % n)
+                stop("layer %s has a different resolution" % n)
             for y1 in range(h, 0, -rows):
                 y0 = max(0, y1 - rows)
                 inp.seek_subimage(idx, 0)

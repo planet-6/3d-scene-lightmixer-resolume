@@ -16,7 +16,7 @@ rr_path = args[0]
 s = bpy.context.scene
 t = s.compositing_node_group if getattr(s, "compositing_node_group", None) else s.node_tree
 rls = [n for n in t.nodes if n.bl_idname == "CompositorNodeRLayers"]
-assert rls, "v drevesu ni Render Layers vozlisca"
+assert rls, "no Render Layers node in the tree"
 img = bpy.data.images.load(rr_path, check_existing=False)
 img.colorspace_settings.name = "Non-Color"     # podatki so ze linearni Rec.709, brez pretvorbe
 node = t.nodes.new("CompositorNodeImage")
@@ -40,4 +40,4 @@ if len(args) > 1:
     t.nodes["LPM_EXR"].directory = args[1]
 print("COMPOSITE", {"render_layers": len(rls), "moved": moved, "missing": sorted(set(missing)), "outputs": sorted(outs)[:6]})
 if missing:
-    sys.exit("manjkajo passi v EXR: %s" % missing)
+    sys.exit("passes missing in the EXR: %s" % missing)

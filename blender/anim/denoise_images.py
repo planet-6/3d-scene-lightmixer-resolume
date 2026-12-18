@@ -17,12 +17,12 @@ args = sys.argv[sys.argv.index("--") + 1:]
 alb_p, nrm_p, outdir = args[0], args[1], args[2]
 ins = args[3:]
 if not ins or len(ins) > 7:
-    raise SystemExit("denoise_images.py: 1 do 7 vhodnih slik, dobil %d" % len(ins))
+    raise SystemExit("denoise_images.py: expected 1 to 7 input images, got %d" % len(ins))
 s = bpy.context.scene
 old = s.compositing_node_group
 ref = next((n for n in old.nodes if n.bl_idname == "CompositorNodeDenoise"), None) if old else None
 if ref is None:
-    raise SystemExit("denoise_images.py: v kompozitorju scene ni vozlisca Denoise (najprej setup_passes.py)")
+    raise SystemExit("denoise_images.py: the scene compositor has no Denoise node (run setup_passes.py first)")
 settings = {i.name: i.default_value for i in ref.inputs if not i.is_linked and hasattr(i, "default_value")}
 t = bpy.data.node_groups.new("LPM_DenoiseImages", "CompositorNodeTree")
 s.compositing_node_group = t
@@ -55,7 +55,7 @@ fo.file_output_items.clear()
 for p in ins:
     src, sz = image_node(p)
     if tuple(sz) != tuple(size):
-        raise SystemExit("denoise_images.py: %s ima velikost %s, vodila %s" % (p, tuple(sz), tuple(size)))
+        raise SystemExit("denoise_images.py: %s has size %s, guides have %s" % (p, tuple(sz), tuple(size)))
     d = t.nodes.new("CompositorNodeDenoise")
     for k, v in settings.items():
         d.inputs[k].default_value = v

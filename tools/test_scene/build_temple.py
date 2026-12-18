@@ -330,8 +330,8 @@ def setup_render(scene, lightgroups, res, samples):
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(prog="build_temple.py")
-    ap.add_argument("--blend", required=True, help="kam shraniti sceno (.blend)")
-    ap.add_argument("--res", default="1280x720", help="resolucija SxV (perf_check pricakuje 1280x720)")
+    ap.add_argument("--blend", required=True, help="where to save the scene (.blend)")
+    ap.add_argument("--res", default="1280x720", help="resolution WxH (perf_check expects 1280x720)")
     ap.add_argument("--samples", type=int, default=128)
     args = ap.parse_args(argv)
     res = tuple(int(v) for v in args.res.lower().split("x"))

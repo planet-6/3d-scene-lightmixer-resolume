@@ -171,7 +171,7 @@ for s in make_pack make_loop; do
   RC=0
   USAGE_OUT=$(trap - ERR; cd "$P" && "tools/$s.sh" 2>&1) || RC=$?
   [ "$RC" -ne 0 ] || die "tools/$s.sh without arguments did not stop"
-  grep -q "tools/$s.sh SCENA.blend" <<< "$USAGE_OUT" || die "tools/$s.sh in the zip does not run: $USAGE_OUT"
+  grep -q "usage: tools/$s.sh SCENE.blend" <<< "$USAGE_OUT" || die "tools/$s.sh in the zip does not run: $USAGE_OUT"
 done
 # Moduli orodja za loope se morajo uvoziti iz paketa z Blenderjevim Pythonom (-B: brez __pycache__ v paketu)
 IMPORT_OUT=$("$BPY" -I -B -c 'import glob, importlib, os, sys

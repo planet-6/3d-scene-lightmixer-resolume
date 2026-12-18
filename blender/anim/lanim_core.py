@@ -88,7 +88,7 @@ def part_index(path):
     if path not in _part_cache:
         inp = oiio.ImageInput.open(path)
         if inp is None:
-            raise IOError("ne morem odpreti %s: %s" % (path, oiio.geterror()))
+            raise IOError("cannot open %s: %s" % (path, oiio.geterror()))
         idx, k = {}, 0
         while inp.seek_subimage(k, 0):
             idx[inp.spec().get_string_attribute("name")] = k
@@ -101,7 +101,7 @@ def part_index(path):
 def image_size(path, layer=None):
     inp = oiio.ImageInput.open(path)
     if inp is None:
-        raise IOError("ne morem odpreti %s: %s" % (path, oiio.geterror()))
+        raise IOError("cannot open %s: %s" % (path, oiio.geterror()))
     k = part_index(path)[layer] if layer else 0
     sp = inp.spec(k, 0)
     inp.close()
@@ -112,14 +112,14 @@ def read_rgb(path, layer=None, y0=None, y1=None):
     """RGB (float32) dela `layer` (ali prvega dela), vrstice y0..y1 (privzeto vse). NaN in inf -> 0."""
     inp = oiio.ImageInput.open(path)
     if inp is None:
-        raise IOError("ne morem odpreti %s: %s" % (path, oiio.geterror()))
+        raise IOError("cannot open %s: %s" % (path, oiio.geterror()))
     k = part_index(path)[layer] if layer else 0
     sp = inp.spec(k, 0)
     if layer:
         names = list(sp.channelnames)
         if names[:3] != [layer + ".R", layer + ".G", layer + ".B"]:
             inp.close()
-            raise IOError("%s: del %s nima kanalov R, G, B (%s)" % (path, layer, names[:4]))
+            raise IOError("%s: part %s has no R, G, B channels (%s)" % (path, layer, names[:4]))
     if y0 is None:
         px = inp.read_image(k, 0, 0, 3, "float")
         h = sp.height
@@ -129,7 +129,7 @@ def read_rgb(path, layer=None, y0=None, y1=None):
         h = y1 - y0
     inp.close()
     if px is None:
-        raise IOError("branje %s (%s) ni uspelo: %s" % (path, layer, oiio.geterror()))
+        raise IOError("reading %s (%s) failed: %s" % (path, layer, oiio.geterror()))
     px = np.asarray(px, np.float32).reshape(h, sp.width, 3)
     return np.nan_to_num(px, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -359,7 +359,7 @@ def sha256_range(path, start, length, chunk=1 << 22):
         while left > 0:
             b = f.read(min(chunk, left))
             if not b:
-                raise IOError("%s: datoteka je krajsa od pricakovane" % path)
+                raise IOError("%s: file is shorter than expected" % path)
             h.update(b)
             left -= len(b)
     return h.hexdigest()
