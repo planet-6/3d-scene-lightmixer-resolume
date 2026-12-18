@@ -19,8 +19,9 @@ __pycache__/
 *.blend[0-9]
 *.blend[0-9][0-9]
 
-# renderji in paketi (veliki, ponovno zgradljivi z blender/*.py)
+# renderji in paketi (veliki, ponovno zgradljivi z blender/*.py; make_pack.sh pise v lightpass/ ob .blend)
 renders/
+lightpass/
 *.lpack
 *.lpack.tmp
 *.exr
@@ -29,9 +30,18 @@ renders/
 /PLAN.md
 /docs/
 
-# lokalne nastavitve Claude Code in njegovi hooki za perf gate (samo lokalno)
+# lokalne nastavitve Claude Code in drugih AI orodij ter hooki za perf gate (samo lokalno)
 .claude/
+/CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+graphify-out/
 tools/hooks/
+
+# logi in lokalne skrivnosti
+*.log
+.env
+.env.*
 
 # OS in urejevalniki
 .DS_Store
