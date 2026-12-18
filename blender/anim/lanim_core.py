@@ -13,6 +13,7 @@ import hashlib
 import math
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,8 +27,16 @@ KG = 1.0 - KR - KB
 GAMMA = 2.4
 # Poti do orodij: okolje LPM_* (make_loop.sh jih izvozi, ko jih preveri; lastna imena, da jih splosne
 # spremenljivke lupine ne povozijo) ali privzete poti na tem Macu
-FFMPEG = os.environ.get("LPM_FFMPEG") or "/opt/homebrew/bin/ffmpeg"
-FFPROBE = os.environ.get("LPM_FFPROBE") or "/opt/homebrew/bin/ffprobe"
+def _brew_tool(name):
+    """Homebrew (Apple Silicon /opt/homebrew, Intel /usr/local), sicer PATH. Edini vir za te poti: make_loop.sh jih vprasa tu."""
+    for d in ("/opt/homebrew/bin", "/usr/local/bin"):
+        if os.access(os.path.join(d, name), os.X_OK):
+            return os.path.join(d, name)
+    return shutil.which(name) or os.path.join("/opt/homebrew/bin", name)
+
+
+FFMPEG = os.environ.get("LPM_FFMPEG") or _brew_tool("ffmpeg")
+FFPROBE = os.environ.get("LPM_FFPROBE") or _brew_tool("ffprobe")
 BLENDER = os.environ.get("LPM_BLENDER") or "/Applications/Blender.app/Contents/MacOS/Blender"
 
 
