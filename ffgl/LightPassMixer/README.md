@@ -138,8 +138,70 @@ A scene can move (a waving flag, a moving reflection) while every light stays li
   3. asks for the light groups (as in `make_pack.sh`), so you can leave during the long render;
   4. renders the base (5 frames) and the core (every frame, crop only), builds and checks `lightpass/<scene>_<profile>.lpack` and `.lanim`.
 
-  A second run continues where it stopped: rendered frames are skipped. Each render folder keeps a stamp (frame range, resolution, render settings, crop); if it does not match, the script stops. After you change the scene itself (animation, lights, materials), run with `--fresh`, which deletes this profile's loop renders and plan first. Without a terminal, `--yes` and an existing `<scene>.groups.json` (or `--groups`) let it run unattended. Measured on the test scene (1080 x 1920, 13 passes, 5 s at 30 fps, profile 75): 68 min GPU, 8.4 GB of renders, 10 MB `.lanim`, about 10 min to build.
+  A second run continues where it stopped: rendered frames are skipped. Each render folder keeps a stamp (frame range, resolution, render settings, crop); if it does not match, the script stops. After you change the scene itself (animation, lights, materials), run with `--fresh`, which deletes the loop renders (scout, base and this profile's core) and the plan first. How the three renders are used and how noise is handled: see "How a loop is built and how noise is handled" below. Without a terminal, `--yes` and an existing `<scene>.groups.json` (or `--groups`) let it run unattended. Measured on the test scene (1080 x 1920, 13 passes, 5 s at 30 fps, profile 75): 68 min GPU, 8.4 GB of renders, 10 MB `.lanim`, about 10 min to build.
 - What the script does by hand: render the scene in three parts (a scout at 1/4 resolution every second frame, a few full base frames, and the crop around the motion every frame with an animated seed; 75 % or 100 %, matching the profile), with the denoise guides kept. Then `blender/anim/lanim_tool.py build --profile 75` (Blender's Python) writes `<scene>.lpack` and `<scene>.lanim`; it stops if the core resolution does not match the profile. `lanim_tool.py check` verifies a pair. Typical size: profile 75 ~2 MB, profile 100 ~6.4 MB per loop second.
+
+## How a loop is built and how noise is handled
+
+This is the reference for what `tools/make_loop.sh` renders and how the finished loop gets its noise level. The numbers live in code: sample counts and frames in `tools/make_loop.sh`, the filter in `blender/anim/lanim_compose.py` (module docstring and `compose_pass`).
+
+### The three renders
+
+All three use Cycles on the GPU, adaptive sampling off, 512 px tiles, one Blender process per frame. Each saves, per pass, the raw image (`raw_<group>`) and the OIDN-denoised image (`<group>`, Blender's compositor Denoise node with that frame's own Denoising Albedo and Normal) in `lightpasses_NNNN.exr`.
+
+| Render | Folder | Frames | Resolution | Samples | Seed | Used for |
+|---|---|---|---|---|---|---|
+| Scout | `loop_scout` | every second frame (N/2 frames) | whole image at 25 % | 256 | animated | the plan: crop around the motion, passes whose reflection moves outside it; also the reflection ratio outside the crop (denoised layers) |
+| Base | `loop_base` | 5 evenly spaced frames (first frame + k N/5, k = 0 to 4) | whole image at 100 % | 256 | fixed (1000) | the static part (time mean, DC) of the whole picture; guides kept |
+| Core | `loop_core_<profile>` | every frame (N) | crop only, at 75 or 100 % of the crop's pack resolution (the profile) | 128 | animated | the moving part, and the static part inside the motion region (profile 100: also inside the crop); guides kept |
+
+The base seed is fixed, so do not count on 5 x 256 independent samples: in tests on Metal, the noise of fixed-seed frames stayed partly correlated (correlation 0.54 to 0.83).
+
+### Denoising
+
+OIDN runs per light group (pass), never on the sum.
+
+- **Time mean (DC):** the raw images of the base (profile 100: also of the core) are averaged, the guides are averaged the same way, and then one OIDN pass per light group denoises the mean (`write_dc_inputs`, `run_denoise`, same Denoise settings as `setup_passes.py`). This is the `.lpack`.
+- **Single frames:** the core's per-frame denoised images (and the scout's) are never averaged into the DC. They are the source of the moving part, and that is where the temporal noise filter works.
+
+### Where the static part comes from
+
+| Area | Profile 75 | Profile 100 |
+|---|---|---|
+| Outside the crop | denoised mean of the 5 base frames | same |
+| Inside the crop, no motion | same (the core is not used for the DC) | denoised mean of the raw base and core frames; core weight rises from 0 at the crop edge to 1 over 32 px, so inside the crop it is the mean of N x 128 samples |
+| Inside the motion region | mean of the N per-frame denoised core frames, faded in by a soft mask | same |
+
+Outside the crop the static part is frozen: it does not flicker, it only carries the noise OIDN leaves on the 5-frame mean (blotches, not grain). Reflections that move outside the crop are added as a smooth ratio from the denoised scout (only for passes the plan finds).
+
+### The motion mask and the temporal noise filter
+
+`compose_pass` runs for every pass and **in both profiles**:
+
+1. **Motion mask** (`block_mask`): blocks of 8 px (x core scale, so 6 px at 75 %) where the power of the slow harmonics (from one cycle per loop up to 3 Hz) is more than 20 times the noise power (harmonics from 12 Hz to Nyquist) and the swing is visible (more than 0.5 of an 8-bit sRGB code at brightness x1, x4 or x16). Isolated blocks (fewer than 3 in their 3 x 3 neighbourhood) are dropped, the rest is grown by 2 blocks. The filter region is this mask grown by 4 px (x scale). Outside it the loop adds nothing and the picture is static.
+2. **Noise level**: per pixel and channel, the mean power of the harmonics from 12 Hz to Nyquist (no real signal is assumed up there), median over 9 x 9 px (x scale), corrected for the median of a chi-squared distribution.
+3. **Wiener shrinkage**: inside the region every harmonic of the loop is multiplied by `max(0, 1 - noise power / signal power)`. The signal power is smoothed over 5 x 5 px up to 3 Hz and 3 x 3 px above, and summed over the colour channels so all three channels get the same gain (otherwise colour fringes). Slow, smooth motion keeps its signal; harmonics that are only noise go to 0.
+4. **Fast edges (E30)**: where harmonics from 4 to 12 Hz carry significant signal (power more than 2.5 times the noise expectation and visible above 0.5 code), grown by 2 px, inside the region, shrinkage is replaced:
+   - profile 75: a `[1 2 1] / 4` filter over time. If the frame noise is independent, its rms drops to about 0.61 of a single frame (0.375 in variance), at the cost of slightly softer fast motion. The DC there comes from the enlarged core mean.
+   - profile 100: the exact denoised frames, **no temporal filtering**. The noise there is that of one 128-sample denoised frame.
+
+So the filter is the same in both profiles; the profiles differ in the fast-edge band, the chroma (4:2:0 against 4:4:4) and where the DC comes from.
+
+| Area | Profile 75 | Profile 100 |
+|---|---|---|
+| Static (outside the motion region) | frozen, no flicker; depends on base samples | frozen, no flicker; inside the crop depends on core and base samples |
+| Slow, smooth motion | Wiener-filtered, low flicker | same |
+| Fast edges (E30) | `[1 2 1] / 4` filtered single frames | exact single frames, unfiltered noise |
+
+### What this means for you
+
+- A single rendered frame (`lightpasses_NNNN.exr`) is noisier than the finished loop: it has had no averaging and no temporal filter. Judge noise on the built `.lanim` in Arena, or say that a frame you looked at is before the filter.
+- What still depends on the sample count: the fast edges (core, 128 samples per frame), the static part (base 256 samples x 5, in profile 100 also the core mean), and the reflection outside the crop (scout, 256 samples at 25 %).
+- The sample counts are constants in `tools/make_loop.sh` (`SCOUT_PY`, `BASE_PY`, `CORE_PY`); there is no command line option. They are part of each render folder's stamp, so after you change them the script stops with "run with --fresh". `--fresh` deletes `loop_scout`, `loop_base`, `loop_core_<profile>` and the plan. The scout and base folders are shared by both profiles, so the other profile's renders need rendering again too.
+
+### How a static pack differs
+
+`tools/make_pack.sh` renders one frame with the scene's own settings (samples, adaptive sampling and seed as saved in the `.blend`; nothing is overridden), denoises each pass with OIDN on that frame with its guides, and exports those denoised passes. There is no mean, no mask and no temporal filter. The noise of a static pack is what the scene's sample count and OIDN give for one frame.
 
 ## .lpack format (v1)
 

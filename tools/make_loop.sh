@@ -14,6 +14,8 @@
 # Ponoven zagon nadaljuje: ze izrisane slicice preskoci. Vsaka mapa renderjev ima zig (.lpm_render: obseg slicic,
 # resolucija, nastavitve renderja, pri jedru tudi izrez); ce se ne ujema, se skripta ustavi. Ce spremenis vsebino
 # scene (animacijo, luci, material), zazeni z --fresh: zig tega ne vidi.
+# Stevilo vzorcev (SCOUT_PY, BASE_PY, CORE_PY spodaj) je konstanta; sprememba zahteva --fresh. Sum po gradnji ureja casovni filter
+# v blender/anim/lanim_compose.py (Wiener v obeh profilih, robni pas E30: 75 = [1 2 1]/4, 100 = tocne slicice), razlaga: ffgl/LightPassMixer/README.md.
 #
 # Zagon: tools/make_loop.sh SCENE.blend [--profile 75|100] [--groups "Name: 1-4 8-5; ..."] [--yes] [--fresh] [--limit-mb MB]
 #   --profile 75 (privzeto, ~2 MB na sekundo loopa) ali 100 (ostrejsi robovi, ~6,4 MB/s, ~1,3 x dlje render)

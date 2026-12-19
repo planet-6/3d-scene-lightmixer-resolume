@@ -93,6 +93,7 @@ The scene must loop seamlessly from its start to its end frame, with an even num
 - Profile `75` renders the moving area at 75 % and is enough in most cases. Profile `100` is full resolution and about three times larger.
 - A 5 s loop at 30 fps (1080 x 1920, 13 passes) took 68 minutes on the GPU and gave a 10 MB `.lanim`.
 - If the script stops or you stop it, run it again: it continues where it stopped. After you change the scene itself (animation, lights, materials), add `--fresh`.
+- Noise: the static part is a denoised mean of several frames, and a temporal noise filter smooths the moving part (in both profiles; only fast edges differ: profile 75 filters them lightly, profile 100 keeps exact frames). A single rendered frame is therefore noisier than the finished loop, so judge noise on the built `.lanim`. Sample counts are constants in `tools/make_loop.sh`. Details: "How a loop is built and how noise is handled" in [the plugin manual](ffgl/LightPassMixer/README.md).
 
 ### 4. Play it in Arena
 
