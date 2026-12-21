@@ -17,8 +17,9 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(FFGL_SDK ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/source/lib)
-# Opozorila SDK niso nasa, ne skrivajmo pa svojih
-set_source_files_properties(${FFGL_SDK}/FFGLSDK.cpp PROPERTIES COMPILE_OPTIONS "-w")
+# Opozorila SDK niso nasa, ne skrivajmo pa svojih. SDK-jev plugMain se tu preimenuje v SdkPlugMain;
+# izvozeni plugMain je v src/PlugMainGuard.cpp (varovalo pred sesutjem ob sproscanju plugina).
+set_source_files_properties(${FFGL_SDK}/FFGLSDK.cpp PROPERTIES COMPILE_OPTIONS "-w" COMPILE_DEFINITIONS "plugMain=SdkPlugMain")
 
 add_library(LightPassMixer MODULE
   src/LightPassMixer.cpp
@@ -27,6 +28,7 @@ add_library(LightPassMixer MODULE
   src/LpackFile.cpp
   src/SceneCache.cpp
   src/BeatClock.cpp
+  src/PlugMainGuard.cpp
   ${FFGL_SDK}/FFGLSDK.cpp
 )
 target_include_directories(LightPassMixer PRIVATE ${FFGL_SDK} src)
@@ -69,6 +71,7 @@ add_library(LightPassMixerDebug MODULE
   src/LpackFile.cpp
   src/SceneCache.cpp
   src/BeatClock.cpp
+  src/PlugMainGuard.cpp
   ${FFGL_SDK}/FFGLSDK.cpp
 )
 target_include_directories(LightPassMixerDebug PRIVATE ${FFGL_SDK} src)
