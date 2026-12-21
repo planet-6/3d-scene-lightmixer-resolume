@@ -11,6 +11,8 @@
 // Postavitev parametrov je od v4 ZAMRZNJENA: samo dodajanje na konec ali v rezervna mesta;
 // imena, tipi, skupine in privzete vrednosti se ne spreminjajo (Arena jih shrani po indeksu;
 // tabela je v tools/params_v4.txt, lokalno orodje za razvoj, ni v gitu).
+// Edina izjema (v4.3, Gregorjeva odlocitev 21. 12. 2026): Color A in B sta iz RGB postala HSBA
+// izbirnika na istem mestu (z rezervnima mestoma bloka); clipi iz v4.0-v4.2 nalozijo napacni barvi A/B.
 //
 // Pravila za hitrost (preverja tools/perf_lint.py, lokalno orodje za razvoj, ni v gitu):
 //  - v vrocih odsekih (PERF-HOT-BEGIN/END) ni alokacij, branja GL stanja, logiranja, I/O ali zaklepanja;
@@ -44,11 +46,11 @@ public:
 	static constexpr float kFadeOff = 0.005f;// Fade pod 5 ms = brez glajenja (enak prag za izpis "Off")
 
 	// ---- postavitev parametrov v4 (po funkciji, ne po skupini; glej tools/params_v4.txt)
-	//  1. vrh (brez skupine):    Scene, Master, Blackout, Fade, All Color (RGB), All Color Mix,
+	//  1. vrh (brez skupine):    Scene, Master, Blackout, Fade, All Color (RGB) in All Color Mix (od v4.3.2 skrita, brez ucinka),
 	//                            Scene Fade, Loop (nekdanje rezervno mesto)
 	//  2. trakovi (brez skupine): za vsako od 8 skupin Dimmer in pod njim barva (HSBA)
 	//  3. skupina "FX A", "FX B": nastavitve efekta (+2 rezervni), nato 8 stikal clanstva
-	//  4. skupina "Color FX":    nastavitve barvnega FX, Color A in B (RGB, +2 rezervni), nato 8 stikal
+	//  4. skupina "Color FX":    nastavitve barvnega FX, Color A in B (HSBA izbirnika), nato 8 stikal
 	//  5. skupina "Flash":       8 stikal (+1 rezervno)
 	//  6. skupina "Output":      Exposure, Tonemap, Dither, Loop Sync (nove globalne nastavitve gredo na konec)
 	enum TopParam : unsigned int
@@ -57,10 +59,10 @@ public:
 		P_MASTER,
 		P_BLACKOUT,
 		P_FADE,
-		P_ALL_R,  // splosna barva (RGB izbirnik): pri All Color Mix 100 % imajo vse skupine to barvo
+		P_ALL_R,  // nekdanja splosna barva (RGB): od v4.3.2 skrita in brez ucinka, mesto ostane
 		P_ALL_G,
 		P_ALL_B,
-		P_ALL_MIX,// 0 = vsaka skupina svojo barvo, 100 = vse skupine splosno barvo (mesanje v OKLab)
+		P_ALL_MIX,// nekdanji All Color Mix: od v4.3.2 skrit in brez ucinka
 		P_SCENE_FADE,// pretapljanje ob menjavi scene v sekundah (0 = rez); nekdanje "Spare 1"
 		P_LOOP,      // animiran loop (.lanim poleg .lpack) vklopljen; nekdanje skrito "Spare 2"
 		P_TOP_COUNT
@@ -89,7 +91,9 @@ public:
 		F_MEMBERS,// prvo od 8 stikal (G1..G8)
 		F_COUNT = F_MEMBERS + kMaxGroups
 	};
-	// ---- barvni FX: nastavitve, Color B, rezerva, stikala clanstva
+	// ---- barvni FX: nastavitve, Color A in B, stikala clanstva
+	// v4.3: Color A in B sta barvna izbirnika (4 zaporedni H/S/B/A, kot trakovi); prej 2x RGB
+	// (3 drsniki, Arena zanje ne narise izbirnika) in 2 rezervni mesti. Indeksi ostalih se ne premaknejo.
 	enum ColParam : unsigned int
 	{
 		C_MODE = 0,
@@ -97,14 +101,14 @@ public:
 		C_RATE,
 		C_PHASE,
 		C_SIZE,
-		C_A_R,// paleta A-B: iz Color A v Color B (RGB izbirnika)
-		C_A_G,
-		C_A_B,
-		C_B_R,
-		C_B_G,
-		C_B_B,
-		C_SPARE1,
-		C_SPARE2,
+		C_A_HUE,// paleta A-B: iz Color A v Color B
+		C_A_SAT,
+		C_A_BRI,
+		C_A_ALPHA,// Arena ga potrebuje za izbirnik, plugin ga ne uporablja
+		C_B_HUE,
+		C_B_SAT,
+		C_B_BRI,
+		C_B_ALPHA,
 		C_MEMBERS,
 		C_COUNT = C_MEMBERS + kMaxGroups
 	};
@@ -160,6 +164,7 @@ private:
 	void AddSpareParam( unsigned int index, const char* name, const char* group );
 	void AddToggleParam( unsigned int index, const char* name, bool def, const char* group );
 	void AddRgbParam( unsigned int first, const char* name, float r, float g, float b, const char* group );
+	void AddHsbaParam( unsigned int first, const char* name, float h, float s, float b, const char* group );
 	void BeginLoad();      // hladno: ob menjavi scene
 	void PumpScene();      // toplo: med nalaganjem en sloj (do 8 MiB) ali ~4 ms pasov na frame
 	void EndSceneFade();   // hladno: konec pretapljanja, stara scena gre iz VRAM

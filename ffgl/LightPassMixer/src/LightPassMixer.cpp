@@ -26,7 +26,7 @@ static CFFGLPluginInfo PluginInfo(
 	2,                // FFGL API major
 	1,                // FFGL API minor
 	4,                // verzija plugina major (v4: zamrznjena postavitev parametrov po funkciji)
-	2,                // verzija plugina minor (v4.1: Scene Fade na mestu Spare 1; v4.2: Loop na mestu Spare 2 in Loop Sync; FFGL nima patch, ta je samo v CMake in Info.plist)
+	3,                // verzija plugina minor (v4.1: Scene Fade na mestu Spare 1; v4.2: Loop na mestu Spare 2 in Loop Sync; v4.3: Color A/B kot HSBA izbirnika; FFGL nima patch, ta je samo v CMake in Info.plist)
 	FF_SOURCE,
 	"Planet6 LightPassMixer: mixes pre-rendered Blender light passes (.lpack) live with dimmer, colour and BPM effects per light group.",
 	"Planet6 LightPassMixer" );
@@ -662,6 +662,24 @@ void LightPassMixer::AddRgbParam( unsigned int first, const char* name, float r,
 			SetParamGroup( first + i, group );
 }
 
+// Barvni izbirnik: Arena ga narise za 4 zaporedne parametre HUE/SATURATION/BRIGHTNESS/ALPHA
+// (vse 0..1, sRGB). Vsak del je svoj parameter, zato lahko Hue mapiras na gumb na kontrolerju.
+void LightPassMixer::AddHsbaParam( unsigned int first, const char* name, float h, float s, float b, const char* group )
+{
+	const std::string n( name );
+	SetParamInfo( first, n.c_str(), FF_TYPE_HUE, h );
+	SetParamInfo( first + 1, ( n + " Sat" ).c_str(), FF_TYPE_SATURATION, s );
+	SetParamInfo( first + 2, ( n + " Bri" ).c_str(), FF_TYPE_BRIGHTNESS, b );
+	SetParamInfo( first + 3, ( n + " Alpha" ).c_str(), FF_TYPE_ALPHA, 1.0f );
+	values[ first ].store( h );
+	values[ first + 1 ].store( s );
+	values[ first + 2 ].store( b );
+	values[ first + 3 ].store( 1.0f );
+	for( unsigned int i = 0; i < 4; ++i )
+		if( group )
+			SetParamGroup( first + i, group );
+}
+
 LightPassMixer::LightPassMixer()
 {
 	SetMinInputs( 0 );
@@ -693,6 +711,10 @@ LightPassMixer::LightPassMixer()
 	AddRangedParam( P_FADE, "Fade", 0.0f, 0.0f, 2.0f );
 	AddRgbParam( P_ALL_R, "All Color", 1.0f, 1.0f, 1.0f, nullptr );
 	AddRangedParam( P_ALL_MIX, "All Color Mix", 0.0f, 0.0f, 100.0f );
+	// v4.3.2: splosna barva odstranjena (Gregorjeva odlocitev 21. 12. 2026). Mesta ostanejo
+	// (skrita, brez ucinka), da se noben drug parameter ne premakne.
+	for( unsigned int p = P_ALL_R; p <= P_ALL_MIX; ++p )
+		SetParamVisibility( p, false, false );
 	AddRangedParam( P_SCENE_FADE, "Scene Fade", 1.0f, 0.0f, 10.0f );// v4.1: na mestu "Spare 1"
 	AddToggleParam( P_LOOP, "Loop", true, nullptr );// v4.2: na mestu "Spare 2"; brez .lanim brez ucinka
 
@@ -740,10 +762,8 @@ LightPassMixer::LightPassMixer()
 	AddRangedParam( ColId( C_SIZE ), "Col Size", 100.0f, 0.0f, 100.0f );
 	for( unsigned int p = C_MODE; p <= C_SIZE; ++p )
 		SetParamGroup( ColId( p ), kColGroup );
-	AddRgbParam( ColId( C_A_R ), "Color A", 1.0f, 0.0f, 0.0f, kColGroup );// privzeto rdeca -> modra
-	AddRgbParam( ColId( C_B_R ), "Color B", 0.0f, 0.0f, 1.0f, kColGroup );
-	AddSpareParam( ColId( C_SPARE1 ), "Col Spare 1", kColGroup );
-	AddSpareParam( ColId( C_SPARE2 ), "Col Spare 2", kColGroup );
+	AddHsbaParam( ColId( C_A_HUE ), "Color A", 0.0f, 1.0f, 1.0f, kColGroup );// privzeto rdeca -> modra
+	AddHsbaParam( ColId( C_B_HUE ), "Color B", 2.0f / 3.0f, 1.0f, 1.0f, kColGroup );
 	for( int g = 0; g < kMaxGroups; ++g )
 		AddToggleParam( ColMemberId( g ), ( "G" + std::to_string( g + 1 ) + " Col FX" ).c_str(), false, kColGroup );
 
@@ -1164,11 +1184,11 @@ void LightPassMixer::UpdateModeRows()
 	if( show == shownColorAB )
 		return;
 	shownColorAB = show;
-	for( unsigned int p = C_A_R; p <= C_B_B; ++p )
+	for( unsigned int p = C_A_HUE; p <= C_B_ALPHA; ++p )
 		SetParamVisibility( ColId( p ), show != 0, true );
 }
 
-// Besedilo vrednosti v Areni ("100%", "360 deg", "+0.5 EV", "0.50 s", RGB 0-255) namesto "100.000000".
+// Besedilo vrednosti v Areni ("100%", "360 deg", "+0.5 EV", "0.50 s") namesto "100.000000".
 // Samo ASCII, ker Arena besedila ne dekodira nujno kot UTF-8.
 char* LightPassMixer::GetParameterDisplay( unsigned int index )
 {
@@ -1177,8 +1197,7 @@ char* LightPassMixer::GetParameterDisplay( unsigned int index )
 	// medpomnilnik na nit: Arena lahko sprasuje iz vec niti hkrati, host besedilo takoj kopira
 	static thread_local char displayOut[ 32 ];
 	const float v = V( index );
-	bool percent  = index == P_MASTER || index == P_ALL_MIX || index == ColId( C_SIZE );
-	const bool rgb = ( index >= P_ALL_R && index <= P_ALL_B ) || ( index >= ColId( C_A_R ) && index <= ColId( C_B_B ) );
+	bool percent  = index == P_MASTER || index == ColId( C_SIZE );
 	bool degrees  = index == ColId( C_PHASE );
 	for( int g = 0; g < kMaxGroups; ++g )
 		percent = percent || index == StripId( g, S_DIMMER );
@@ -1189,8 +1208,6 @@ char* LightPassMixer::GetParameterDisplay( unsigned int index )
 	}
 	if( percent )
 		std::snprintf( displayOut, sizeof( displayOut ), "%.0f%%", v );
-	else if( rgb )
-		std::snprintf( displayOut, sizeof( displayOut ), "%.0f", v * 255.0f );
 	else if( degrees )
 		std::snprintf( displayOut, sizeof( displayOut ), "%.0f deg", v );
 	else if( index == OutId( O_EXPOSURE ) )
@@ -1262,19 +1279,13 @@ int LightPassMixer::BuildLights( double dt, int uploadedLayers )
 	const double colT      = beats / kRateBeats[ Clampi( (int)( V( ColId( C_RATE ) ) + 0.5f ), 0, kRateCount - 1 ) ];
 	const double colPhase  = (double)V( ColId( C_PHASE ) ) / 360.0;
 	const float colSize    = V( ColId( C_SIZE ) ) * 0.01f;
-	// lastni barvi palete A-B (RGB izbirnika, sRGB -> linearno -> OKLab), samo ce sta v uporabi
+	// lastni barvi palete A-B (HSB izbirnika, sRGB -> linearno -> OKLab), samo ce sta v uporabi
 	Lab labCA, labCB;
 	if( nc > 0 && palette == 0 )
 	{
-		labCA = LinearToOklab( SrgbToLinear( V( ColId( C_A_R ) ) ), SrgbToLinear( V( ColId( C_A_G ) ) ), SrgbToLinear( V( ColId( C_A_B ) ) ) );
-		labCB = LinearToOklab( SrgbToLinear( V( ColId( C_B_R ) ) ), SrgbToLinear( V( ColId( C_B_G ) ) ), SrgbToLinear( V( ColId( C_B_B ) ) ) );
+		labCA = PickerToOklab( V( ColId( C_A_HUE ) ), V( ColId( C_A_SAT ) ), V( ColId( C_A_BRI ) ) );
+		labCB = PickerToOklab( V( ColId( C_B_HUE ) ), V( ColId( C_B_SAT ) ), V( ColId( C_B_BRI ) ) );
 	}
-	// splosna barva: vse skupine proti eni barvi (All Color Mix), mesano v OKLab
-	const float allMix      = std::min( std::max( V( P_ALL_MIX ) * 0.01f, 0.0f ), 1.0f );
-	const float allLin[ 3 ] = { SrgbToLinear( V( P_ALL_R ) ), SrgbToLinear( V( P_ALL_G ) ), SrgbToLinear( V( P_ALL_B ) ) };
-	Lab labAll;
-	if( allMix > 0.0f && allMix < 1.0f )
-		labAll = LinearToOklab( allLin[ 0 ], allLin[ 1 ], allLin[ 2 ] );
 
 	// ---- skupine: dimmer, barva, flash, glajenje (Fade) in izhod
 	int count = 0;
@@ -1290,20 +1301,6 @@ int LightPassMixer::BuildLights( double dt, int uploadedLayers )
 		HsvToRgb( hue, sat, 1.0f, rgbA );
 		for( int c = 0; c < 3; ++c )
 			rgbA[ c ] = SrgbToLinear( rgbA[ c ] ) * bri;
-		// osnovna barva skupine: lastna barva, pomesana s splosno (pri 100 % tocno splosna)
-		float briEff = bri;
-		if( allMix >= 1.0f )
-		{
-			rgbA[ 0 ] = allLin[ 0 ];
-			rgbA[ 1 ] = allLin[ 1 ];
-			rgbA[ 2 ] = allLin[ 2 ];
-			briEff    = 1.0f;
-		}
-		else if( allMix > 0.0f )
-		{
-			OklabToLinear( MixLab( LinearToOklab( rgbA[ 0 ], rgbA[ 1 ], rgbA[ 2 ] ), labAll, allMix ), rgbA );
-			briEff = bri + ( 1.0f - bri ) * allMix;
-		}
 
 		// barvne postaje za to skupino, samo ce je v barvnem FX. A-B = Color A -> Color B;
 		// svetlost osnovne barve velja za vse palete (homogeno v OKLab: Lab * cbrt(k)).
@@ -1313,7 +1310,7 @@ int LightPassMixer::BuildLights( double dt, int uploadedLayers )
 		{
 			labA = LinearToOklab( rgbA[ 0 ], rgbA[ 1 ], rgbA[ 2 ] );
 			// vse palete (tudi A-B) dobijo svetlost osnovne barve: Bri skupine deluje vedno enako
-			const float sa = std::cbrt( briEff );
+			const float sa = std::cbrt( bri );
 			m              = palette == 0 ? 2 : kPalettes[ palette ].count;
 			for( int s = 0; s < m; ++s )
 			{

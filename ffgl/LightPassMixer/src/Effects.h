@@ -342,6 +342,14 @@ inline Lab PickerToOklab( float hue, float sat )
 	return LinearToOklab( SrgbToLinear( rgb[ 0 ] ), SrgbToLinear( rgb[ 1 ] ), SrgbToLinear( rgb[ 2 ] ) );
 }
 
+// Barva iz color pickerja (HSB, sRGB) -> OKLab, skupaj s svetlostjo (Color A in B palete A-B)
+inline Lab PickerToOklab( float hue, float sat, float bri )
+{
+	float rgb[ 3 ];
+	HsvToRgb( hue, sat, bri, rgb );
+	return LinearToOklab( SrgbToLinear( rgb[ 0 ] ), SrgbToLinear( rgb[ 1 ] ), SrgbToLinear( rgb[ 2 ] ) );
+}
+
 // Barvni efekt
 enum ColMode : int
 {
@@ -352,7 +360,7 @@ enum ColMode : int
 };
 static const char* const kColModeNames[ COL_MODE_COUNT ] = { "Static", "Step", "Fade" };
 
-// Palete. "A-B" uporabi Color A in Color B (RGB izbirnika), ostale so fiksne (sRGB hex).
+// Palete. "A-B" uporabi Color A in Color B (HSB izbirnika), ostale so fiksne (sRGB hex).
 static const int kPaletteCount   = 8;
 static const int kPaletteMaxStop = 6;
 struct PaletteDef

@@ -156,10 +156,10 @@ The panel is ordered **by function, not by group**: what you play is at the top 
 
 | Block (Arena group) | Parameters |
 |---|---|
-| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `All Color` (RGB picker), `All Color Mix` %, `Scene Fade` s (v4.1, "Cut" at 0), `Loop` (v4.2, animated loop on/off; no effect without a `.lanim`) |
+| Top (no group) | `Scene` (file), `Master` %, `Blackout`, `Fade` s, `Scene Fade` s (v4.1, "Cut" at 0), `Loop` (v4.2, animated loop on/off; no effect without a `.lanim`) |
 | Strips (no group), 8 slots | `G<n> Dimmer` %, directly followed by `G<n> Color` (HSBA picker) |
 | `FX A`, `FX B` | `Form` (Chase, Wave, Pulse, Strobe, Ramp, Random), `Rate` (4 bars to 1/8 beat), `Size` %, `Phase` deg, `Width` %, `Dir` (Fwd, Back, Bounce, Out, In, Random), then 8 member toggles `G<n> FX A` |
-| `Color FX` | `Col Mode` (Static, Step, Fade), `Col Palette` (A-B, Rainbow, Fire, Ice, Neon, Sunset, Warm-Cool, RGB), `Col Rate`, `Col Phase` deg, `Col Size` %, `Color A` and `Color B` (RGB pickers), then 8 toggles `G<n> Col FX` |
+| `Color FX` | `Col Mode` (Static, Step, Fade), `Col Palette` (A-B, Rainbow, Fire, Ice, Neon, Sunset, Warm-Cool, RGB), `Col Rate`, `Col Phase` deg, `Col Size` %, `Color A` and `Color B` (HSBA pickers, v4.3), then 8 toggles `G<n> Col FX` |
 | `Flash` | 8 toggles `G<n> Flash` |
 | `Output` | `Exposure` EV, `Tonemap` (Clip / Soft), `Dither`, `Loop Sync` (v4.2: Free, 1/2 beat, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars) |
 
@@ -168,12 +168,14 @@ UI rules:
 - Unused group slots are hidden. Without a scene all 8 slots are shown with static names.
 - Rows are hidden only by **mode**, never by toggle state: `Color A` and `Color B` are shown only for palette A-B. Rows must not move under the operator's finger during a show.
 - Toggles stay toggles (one APC pad with LED each), not merged option lists.
-- Value text is formatted by the plugin (`100%`, `360 deg`, `+0.5 EV`, `0.30 s`, `Off`, RGB channels 0-255), ASCII only.
+- Value text is formatted by the plugin (`100%`, `360 deg`, `+0.5 EV`, `0.30 s`, `Off`), ASCII only.
 
 Freeze rules (checked by the maintainer's local test tools, which are not in this repository):
 - Existing rows never change; new parameters go at the end (the `Output` block is last, so new global settings land there).
-- Each block has hidden **spare slots** (`FX A Spare 1/2`, `FX B Spare 1/2`, `Col Spare 1/2`, `Flash Spare 1`; the top block's spares became `Scene Fade` in v4.1 and `Loop` in v4.2, so clips saved with v4.1.x load `Loop` as off). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
+- Each block has hidden **spare slots** (`FX A Spare 1/2`, `FX B Spare 1/2`, `Flash Spare 1`; the top block's spares became `Scene Fade` in v4.1 and `Loop` in v4.2, so clips saved with v4.1.x load `Loop` as off; the `Color FX` spares were used up in v4.3). A new parameter of that block may replace a spare in place (same index and group), so blocks can grow without moving anything.
 - v3 replaced the v2 layout (grouped by group) and v4 added the RGB colours (12. 12. 2026), both before any show used them. Compositions saved with an older layout load with wrong values; re-create the clip.
+- The one exception to the freeze is v4.3: Arena draws a colour picker only for four consecutive parameters (hue, saturation, brightness, alpha); three RGB parameters show as three plain sliders. `Color A` and `Color B` were RGB, so in v4.3 they became HSBA pickers in the same place, using the two `Col Spare` slots; no other index moved. Clips saved with v4.0 to v4.2 load wrong `Color A` and `Color B` (everything else is kept): if Arena maps the old values onto the new slots, both colours get brightness 0, so palette A-B (the default) turns the Color FX groups black. Set both colours again.
+- v4.3.2 removed the global colour (`All Color`, three RGB sliders, and `All Color Mix`). Its four slots stay in place, hidden and without effect, so no other parameter moves; a clip that had `All Color Mix` above 0 now shows the groups' own colours.
 
 ### FX semantics
 
@@ -195,8 +197,8 @@ Freeze rules (checked by the maintainer's local test tools, which are not in thi
 - Palette transitions are interpolated in OKLab, so they do not pass through a muddy, darker middle.
 - Brightness is applied homogeneously: linear × k equals Lab × cbrt(k).
 - The light itself is always summed in linear light.
-- Colour chain per group: own colour (HSBA picker), then mixed in OKLab towards `All Color` by `All Color Mix` (100 % = exactly `All Color` on every group), then mixed towards the colour FX by `Col Size`.
-- Palette `A-B` runs from `Color A` to `Color B` (RGB pickers, each channel a separate parameter for a MIDI knob). All palettes, A-B included, take the brightness of the group's base colour, so a group's `Bri` acts the same with any palette.
+- Colour chain per group: own colour (HSBA picker), then mixed in OKLab towards the colour FX by `Col Size`.
+- Palette `A-B` runs from `Color A` to `Color B` (HSBA pickers like the group colours; hue, saturation and brightness are separate parameters, so each can go on a MIDI knob; alpha is not used). Their own brightness counts: `Color A` at brightness 0 fades to black. All palettes, A-B included, take the brightness of the group's base colour, so a group's `Bri` acts the same with any palette.
 - The dimmer uses a square law.
 
 ### Clock
